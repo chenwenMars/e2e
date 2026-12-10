@@ -111,18 +111,12 @@ import { BLOCKABLE_CODES } from '../../src/index.ts';
 import { list as listFromE2E } from '../../src/index.ts';
 // @ts-expect-error suite execution belongs to e2e/runner, not the test SDK
 import { run as runFromE2E } from '../../src/index.ts';
-// @ts-expect-error openHost is e2e/runner: importing e2e does not load the runner
-import { openHost as openHostFromE2E } from '../../src/index.ts';
 // @ts-expect-error exploration belongs to e2e/runner, not the test SDK
 import { explore as exploreFromE2E } from '../../src/index.ts';
-// @ts-expect-error host types belong to e2e/runner, not the test SDK
-import type { E2EHost as E2EHostFromE2E } from '../../src/index.ts';
-// @ts-expect-error the unpublished top-level openSession was replaced by openHost
-import { openSession as removedOpenSession } from '../../src/runner.ts';
+// @ts-expect-error openHost was removed from e2e/runner: use launch() from @e2e-dev/core
+import { openHost as removedOpenHost } from '../../src/runner.ts';
 import {
   ConfigurationError,
-  type E2EHost,
-  type E2ESession,
   explore,
   type ExploreOptions,
   type ExploreResult,
@@ -130,16 +124,12 @@ import {
   list,
   type ListedPair,
   type ListOptions,
-  openHost,
   run,
   type RunEventSink,
   type RunOptions,
   type RunResult,
-  type OpenHostOptions,
-  type OpenSessionOptions,
   type SerializedError,
   type StepProgress,
-  type StepRecord,
 } from '../../src/runner.ts';
 
 isDefinedTool;
@@ -147,11 +137,8 @@ createAgent;
 BLOCKABLE_CODES;
 listFromE2E;
 runFromE2E;
-openHostFromE2E;
 exploreFromE2E;
-removedOpenSession;
-declare const rootHost: E2EHostFromE2E;
-rootHost;
+removedOpenHost;
 
 declare const agent: Agent;
 declare const appFixture: App;
@@ -1365,6 +1352,23 @@ configTest.extend({ handset: async ({ handset }, use) => { await use(handset); }
 });
 // @ts-expect-error handset has type Handset | undefined, so a string can't be passed to use
 configTest.extend({ handset: async ({}, use) => { await use('not a handset'); } });
+// An engine that types `context` keeps it a test fixture, even where its state outlives a test.
+interface HandsetContext extends Omit<Context, 'create'> { readonly handset: Handset }
+const contextEngine = defineEngine<{ readonly handset: Handset; readonly context: HandsetContext }, 'ios', 'worker'>({ name: 'handset', version: '1.0.0', spiVersion: 1, platform: 'ios', isolation: 'worker', fixtures: { handset: () => ({ closeApp: async () => {} }) } });
+const contextConfig = { targets: [{ engine: contextEngine }] } satisfies E2EConfig;
+const contextTest = test.extend<{}, {}, typeof contextConfig>();
+contextTest('reads the engine context', async ({ context }) => { await context.handset.closeApp(); });
+contextTest.beforeAll(async ({ handset, app }) => { await handset.closeApp(); await app.open(); });
+// @ts-expect-error context is a test fixture: a suite hook does not get it
+contextTest.beforeAll(async ({ context }) => { void context.name; });
+// @ts-expect-error context is a test fixture: a worker fixture does not get it
+contextTest.extend<{}, { warm: string }>({ warm: [async ({ context }, use) => { await use(context.name); }, { scope: 'worker' }] });
+// The worker half keeps each member of an engine's union of fixture sets.
+const unionEngine = defineEngine<{ readonly handset: Handset } | { readonly tablet: Handset }, 'ios', 'worker'>({ name: 'union', version: '1.0.0', spiVersion: 1, platform: 'ios', isolation: 'worker', fixtures: { handset: () => ({ closeApp: async () => {} }) } });
+const unionConfig = { targets: [{ engine: unionEngine }] } satisfies E2EConfig;
+test.extend<{}, {}, typeof unionConfig>().beforeAll(async (fixtures) => {
+  if ('handset' in fixtures) await fixtures.handset.closeApp();
+});
 // With a string platform, every target still has app and screen.
 const stringEngine = defineEngine<{}, string>({ name: 'plain', version: '1.0.0', spiVersion: 1, platform: 'plain' });
 const plainConfig = { targets: [{ engine: stringEngine }, { engine: handsetEngine }] } satisfies E2EConfig;
@@ -1997,7 +2001,7 @@ describe('async group', async () => {});
 beforeAll((fixtures) => void fixtures.screen);
 beforeAll((fixtures) => void (fixtures satisfies WorkerFixtures));
 
-// Suite execution accepts project selection, progress, and cancellation; execution settings live in config.
+// Suite execution accepts selection, progress, and cancellation; execution settings live in config.
 declare const runResult: RunResult;
 void (run() satisfies Promise<RunResult>);
 void run({
@@ -2022,8 +2026,14 @@ void (((event: RunEvent) => { event.type; }) satisfies RunEventSink);
 void run({ rawConfig: { targets } });
 // @ts-expect-error targetIds is an internal runner option
 void run({ targetIds: ['web'] });
-// @ts-expect-error public execution settings belong in the config
-void run({ targets: ['web'] });
+// Suite execution selects with every list option, under the same names.
+void run({
+  targets: ['web'], tags: ['smoke'], tagMode: 'all', excludeTags: ['slow'], grep: [/^plain$/], grepInvert: [/other/],
+  lastFailed: false, shard: { index: 1, total: 2 }, passWithNoTests: true, output: 'out', env: {},
+} satisfies RunOptions);
+({}) as ListOptions satisfies RunOptions;
+// @ts-expect-error grep is an array of RegExp, not strings
+void run({ grep: ['plain'] });
 // @ts-expect-error freshGraph is a CLI option, not an embedded execution option
 void run({ freshGraph: true });
 // @ts-expect-error debug terminal output is a CLI option
@@ -2084,86 +2094,10 @@ void disposition;
 declare const listedPair: ListedPair;
 listedPair.filter satisfies string | undefined;
 
-// `e2e/runner` hosts worker resources and opens a named, test-lifetime session with typed fixtures.
-type HostedFixtures = { device: { tap(): void } };
-declare const host: E2EHost<HostedFixtures>;
-declare const session: E2ESession<HostedFixtures>;
-declare const signal: AbortSignal;
-void (openHost() satisfies Promise<E2EHost>);
-void (openHost<HostedFixtures>({
-  cwd: '.', config: 'e2e.config.ts', target: 'web', env: {}, signal, headed: true,
-  onNotice: (target, message) => {
-    target satisfies string;
-    message satisfies string;
-  },
-} satisfies OpenHostOptions) satisfies Promise<E2EHost<HostedFixtures>>);
-void openHost({ config: { targets } });
-void (host.runId satisfies string);
-void (host.target satisfies string);
-void (host.close() satisfies Promise<readonly SerializedError[]>);
-void (host satisfies AsyncDisposable);
-void (host[Symbol.asyncDispose]() satisfies PromiseLike<void>);
-// @ts-expect-error the deadline belongs to each session, not the host
-void openHost({ timeout: 1000 });
-// @ts-expect-error steps belong to each session, not the host
-void openHost({ onStep: (_step: StepProgress) => {} });
-// @ts-expect-error the default agent is selected per session
-void openHost({ agent: 'buyer' });
-// @ts-expect-error the host has no test fixtures until a session opens
-host.fixtures;
-
-void (host.openSession({ name: 'checkout' }) satisfies Promise<E2ESession<HostedFixtures>>);
-void host.openSession({
-  name: 'checkout', timeout: 30_000, signal, agent: 'buyer',
-  onStep: (step) => {
-    step satisfies StepProgress;
-    if (step.phase === 'end') step.status satisfies StepRecord['status'];
-    if (step.phase === 'end') step.cache?.mode satisfies 'self-finalized' | 'agent-concluded' | 'missed' | undefined;
-  },
-} satisfies OpenSessionOptions);
-// @ts-expect-error every hosted session requires options with a name
-void host.openSession();
-// @ts-expect-error name is required even when a timeout is supplied
-void host.openSession({ timeout: 1000 });
-// @ts-expect-error name is a string, not a title path array
-void host.openSession({ name: ['checkout'] });
-// @ts-expect-error the deadline is milliseconds, not a duration string
-void host.openSession({ name: 'checkout', timeout: '30s' });
-// @ts-expect-error a session is opened on its host's config
-void host.openSession({ name: 'checkout', config: { targets } });
-// @ts-expect-error the project directory belongs to the host
-void host.openSession({ name: 'checkout', cwd: '.' });
-// @ts-expect-error a session is opened on its host's target
-void host.openSession({ name: 'checkout', target: 'web' });
-// @ts-expect-error the environment belongs to the host
-void host.openSession({ name: 'checkout', env: {} });
-// @ts-expect-error headed mode belongs to the host
-void host.openSession({ name: 'checkout', headed: true });
-// @ts-expect-error provisioning notices belong to the host
-void host.openSession({ name: 'checkout', onNotice: (_target: string, _message: string) => {} });
-
-void (session.runId satisfies string);
-void (session.attemptId satisfies string);
-void (session.target satisfies string);
-void (session.fixtures.agent satisfies Agent);
-void (session.fixtures.app satisfies App);
-void (session.fixtures.screen satisfies Screen);
-void (session.fixtures.device.tap satisfies () => void);
-void (session.artifactsDir satisfies string);
-void (session.tracePath satisfies string);
-void (session.steps() satisfies readonly StepRecord[]);
-declare const stepRecord: StepRecord;
-void (stepRecord.observationTruncated satisfies boolean | undefined);
-void (session.report() satisfies Report | undefined);
-void (session.close() satisfies Promise<readonly SerializedError[]>);
-void (session satisfies AsyncDisposable);
-void (session[Symbol.asyncDispose]() satisfies PromiseLike<void>);
-// @ts-expect-error the session's steps are the report's, read-only
-session.steps().push({} as StepRecord);
-// @ts-expect-error the generated trace path is not caller-controlled
-session.tracePath = '/tmp/trace.md';
-// @ts-expect-error closing returns a read-only list of failures
-(await session.close()).push({} as SerializedError);
+declare const stepProgress: StepProgress;
+if (stepProgress.phase === 'end') stepProgress.cache?.mode satisfies 'self-finalized' | 'agent-concluded' | 'missed' | undefined;
+declare const serializedError: SerializedError;
+serializedError.code satisfies string;
 
 /** Serial verdict provenance is optional on reports written by older runners. */
 type SerialReportAttempt = Report['run']['serialGroups'][number]['attempts'][number];

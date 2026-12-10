@@ -148,7 +148,7 @@ export const OWNER_MEMBERS = ['agent', 'create', 'close'] as const satisfies rea
 /** A context without the owner's members: what a session a `launch()` host opens holds, which `launch()` types as its `SessionContext`. */
 export type OwnerlessContext = Omit<Context, (typeof OWNER_MEMBERS)[number]>;
 
-/** Builds the `context` fixture of an attempt something owns: a test, a hook, an `e2e mcp` or `openHost` session. */
+/** Builds the `context` fixture of an attempt something owns: a test, a hook, or an `e2e mcp` session. */
 export function createContext(parts: ContextParts, owner: ContextOwnerParts): Context {
   const context: Context = {
     name: parts.name,
@@ -162,6 +162,42 @@ export function createContext(parts: ContextParts, owner: ContextOwnerParts): Co
     close: () => owner.close(),
   };
   return withScreens(context, parts);
+}
+
+/** The fixtures the test's own context holds under the same names: an override of one from `test.extend()` is what the context holds too. */
+export const HELD_FIXTURES = ['app', 'screen', 'agent'] as const satisfies readonly (keyof Context)[];
+
+/** The values `test.extend()` overrides handed over for some of the fixtures a context holds, by name. */
+export type HeldOverrides = Partial<Record<(typeof HELD_FIXTURES)[number], unknown>>;
+
+/**
+ * The test's own `context` holding `overrides` in place of the built-in
+ * `app`, `screen`, and `agent`, so that `context.app === app` for code that
+ * names both. Where the engine lists screens, an overridden `screen` is also
+ * the first one `screens()` and `waitForScreen()` resolve with. Every other
+ * member is the built-in context's own, so a context `create()` makes keeps
+ * the fixtures of its own session.
+ */
+export function withHeldOverrides<Built extends object>(context: Built, overrides: HeldOverrides): Built {
+  const view: Built = Object.defineProperties({} as Built, Object.getOwnPropertyDescriptors(context));
+  for (const [name, value] of Object.entries(overrides)) Object.defineProperty(view, name, { enumerable: true, value });
+  if (!Object.hasOwn(overrides, 'screen')) return view;
+  const { screen: first, screens, waitForScreen } = context as Partial<{
+    readonly screen: WindowScreen;
+    screens(match?: ScreenMatcher): Promise<readonly WindowScreen[]>;
+    waitForScreen(what: (() => Promise<void>) | ScreenMatcher, options?: ActionOptions): Promise<WindowScreen>;
+  }>;
+  const swap = (screen: WindowScreen): WindowScreen => (screen === first ? (overrides.screen as WindowScreen) : screen);
+  if (screens !== undefined) {
+    const listed = async (match?: ScreenMatcher): Promise<readonly WindowScreen[]> => (await screens(match)).map(swap);
+    Object.defineProperty(view, 'screens', { enumerable: true, value: listed });
+  }
+  if (waitForScreen !== undefined) {
+    // Not async: a call with wrong arguments throws as the built-in one does, before any promise.
+    const waited = (what: (() => Promise<void>) | ScreenMatcher, options?: ActionOptions): Promise<WindowScreen> => waitForScreen(what, options).then(swap);
+    Object.defineProperty(view, 'waitForScreen', { enumerable: true, value: waited });
+  }
+  return view;
 }
 
 /** Builds the `context` of a session a `launch()` host opens. */
