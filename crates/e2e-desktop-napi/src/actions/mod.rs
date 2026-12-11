@@ -6,12 +6,13 @@
 use crate::ax::{self, AXError, Element, Value};
 use crate::failure::{Delivery, Failure, Outcome, codes};
 use crate::input::{self, Pointer, Route};
-use crate::refs::{self, Entry};
+use crate::refs::{self, Entry, Home};
 use crate::roles;
 use crate::windows;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+mod menu_clicks;
 mod menus;
 mod pointer;
 mod scroll;
@@ -40,7 +41,7 @@ const MENU_SHOW_WAIT: Duration = Duration::from_millis(1_000);
 const POLL: Duration = Duration::from_millis(30);
 /// How long before the deadline a wait that ends in a refusal gives up: the engine cuts the call off at that same
 /// deadline, and a refusal that came after it would read as input that may have reached the app.
-const ANSWER_MARGIN: Duration = Duration::from_millis(200);
+pub(crate) const ANSWER_MARGIN: Duration = Duration::from_millis(200);
 
 /// What `act` does.
 pub enum Action {
@@ -85,7 +86,7 @@ thread_local! {
 
 /// Refuses to send input once the caller gave up on the action: it was cancelled, or its deadline passed. The reads
 /// before an input can take long on a slow app, and input sent after the caller moved on would land unasked.
-fn go(what: &str) -> Outcome<()> {
+pub(crate) fn go(what: &str) -> Outcome<()> {
     CURRENT.with(|current| match current.borrow().as_ref() {
         Some((run, _)) if run.cancelled() => Err(Failure::refused(codes::TIMEOUT, format!("{what}: the action was cancelled before its input was sent"))),
         Some((_, deadline)) if Instant::now() >= *deadline => {
@@ -182,6 +183,17 @@ fn resolve(reference: &str) -> Outcome<Entry> {
     }
 }
 
+/// The window an element was read in, which physical input and typing go through. A control of a status item (in its
+/// menu, or a popover it shows) is in none: it takes what accessibility sends to the element itself, and nothing else.
+fn window_of(entry: &Entry, what: &str) -> Outcome<Element> {
+    match entry.home {
+        Home::Window(window) => windows::find(entry.pid, window),
+        Home::StatusItems => {
+            Err(Failure::refused(codes::ACTION_NOT_SUPPORTED, format!("the control belongs to a status item, in no window, and {what} goes through a window")))
+        }
+    }
+}
+
 /// Polls `check` until it holds or the effect wait (bounded by the deadline) ends.
 fn until(deadline: Instant, mut check: impl FnMut() -> bool) -> bool {
     let end = (Instant::now() + EFFECT_WAIT).min(deadline);
@@ -212,7 +224,7 @@ fn gone_wait_end(now: Instant, deadline: Option<Instant>) -> Instant {
 
 /// Performs an AX action. Once the action is sent, an error answer cannot show that nothing happened, so the element is
 /// read again to tell (`answered`).
-fn perform(element: &Element, action: &str, what: &str) -> Outcome<()> {
+pub(crate) fn perform(element: &Element, action: &str, what: &str) -> Outcome<()> {
     go(what)?;
     element.set_timeout(BLOCKING_ACTION_SECONDS);
     let result = element.perform(action);
@@ -346,11 +358,6 @@ fn forward(app: &Element, window: &Element) -> Result<bool, AXError> {
     }
 }
 
-/// Waits a moment for a menu an action opened to show, so the next read finds it; an action that opens none waits it out and is still done.
-fn menu_shown(pid: i32, before: usize, deadline: Instant) {
-    until(deadline.min(Instant::now() + MENU_SHOW_WAIT), || windows::open_menus(pid) > before);
-}
-
 /// Waits within the action's budget for a control to be enabled, as an actionability wait does, and refuses it if it
 /// stays disabled: a disabled AppKit control may still offer AXPress and acknowledge it while ignoring it. A control
 /// with no enabled state goes at once.
@@ -431,13 +438,22 @@ fn click_shown(entry: &Entry, deadline: Instant) -> Outcome<()> {
     if role == "textfield" && settable(element, "AXFocused", "click")? {
         return focus(element, deadline);
     }
+    let in_status_items = entry.home == Home::StatusItems;
+    if in_status_items && ax_role == "AXMenuBarItem" {
+        return menu_clicks::click_status_item(element, entry.pid, deadline);
+    }
     let names = action_names(element, "click")?;
     if let Some(action) = ["AXPress", "AXOpen", "AXConfirm"].into_iter().find(|name| names.iter().any(|candidate| candidate == name)) {
         // Only a press that opens a menu waits for it, so only it counts the open menus, a read of every window there is.
         let before = (ax_role == "AXPopUpButton" || ax_role == "AXMenuButton").then(|| windows::open_menus(entry.pid));
+        // A press on an item of a status menu changes what is open: it closes the menu, or shows the item's submenu.
+        let picked_from = (in_status_items && ax_role == "AXMenuItem").then(|| windows::open_menus(entry.pid)).filter(|open| *open > 0);
         perform(element, action, "click")?;
         if let Some(before) = before {
-            menu_shown(entry.pid, before, deadline);
+            menu_clicks::shown(entry.pid, before, deadline);
+        }
+        if let Some(open) = picked_from {
+            menu_clicks::settled(entry.pid, open, deadline);
         }
         return Ok(());
     }
@@ -501,7 +517,7 @@ fn focus(element: &Element, deadline: Instant) -> Outcome<()> {
 
 /// Runs `work` as the action `input_id` names: until it returns, every input it sends first checks that the action was
 /// not cancelled and is still in time (`go`).
-fn guarded<T>(input_id: Option<u32>, deadline: Instant, work: impl FnOnce() -> Outcome<T>) -> Outcome<T> {
+pub(crate) fn guarded<T>(input_id: Option<u32>, deadline: Instant, work: impl FnOnce() -> Outcome<T>) -> Outcome<T> {
     CURRENT.with(|current| *current.borrow_mut() = Some((input::TypingRun::start(input_id), deadline)));
     let outcome = work();
     CURRENT.with(|current| current.borrow_mut().take());
@@ -534,7 +550,7 @@ fn run(reference: &str, action: Action, deadline: Instant) -> Outcome<()> {
             let scrolled = reveal(element, deadline, "right click")?;
             let before = windows::open_menus(entry.pid);
             after_scroll(scrolled, perform(element, "AXShowMenu", "right click"))?;
-            menu_shown(entry.pid, before, deadline);
+            menu_clicks::shown(entry.pid, before, deadline);
             Ok(())
         }
         Action::Focus => focus(element, deadline),
@@ -555,7 +571,19 @@ fn run(reference: &str, action: Action, deadline: Instant) -> Outcome<()> {
 /// out once `input_id` was cancelled or `deadline` passed.
 /// With `focused`, the key goes only while the element that ref names holds the app's focus: a window that came forward
 /// can open a sheet that takes it, and a locator's key must reach its own control.
-pub fn press(pid: i32, window: u32, combo: &str, physical: bool, focused: Option<&str>, input_id: Option<u32>, deadline: Instant) -> Outcome<()> {
+/// `before_send` runs once the menu scan passed, before the last checks on the app, and again after them, before the key;
+/// either call can refuse the key.
+#[expect(clippy::too_many_arguments, reason = "the fields of the napi `PressOptions`, and the clipboard keeper's hook")]
+pub fn press(
+    pid: i32,
+    window: u32,
+    combo: &str,
+    physical: bool,
+    focused: Option<&str>,
+    input_id: Option<u32>,
+    deadline: Instant,
+    before_send: &mut dyn FnMut() -> Outcome<()>,
+) -> Outcome<()> {
     let combo = input::parse_combo(combo)?;
     guarded(input_id, deadline, || {
         let element = windows::find(pid, window)?;
@@ -574,6 +602,11 @@ pub fn press(pid: i32, window: u32, combo: &str, physical: bool, focused: Option
             }
             None => None,
         };
+        // After the menu scan, which can take a second, and before the window, focus, and frontmost reads, so the last
+        // check on the app still comes right before the key: the hook can take a while. It runs again after those reads.
+        // A press cancelled or out of time by now, as one that waited for another Copy's turn, reads no clipboard.
+        go("press")?;
+        before_send()?;
         // A key sent as physical input goes to whatever app is frontmost: the user may have switched apps since the raise,
         // while the app still names its own focused control. The window check waits on the app, so it comes first.
         if physical {
@@ -590,6 +623,9 @@ pub fn press(pid: i32, window: u32, combo: &str, physical: bool, focused: Option
         if physical && !frontmost(pid)? {
             return Err(Failure::refused(codes::ACTION_FAILED, "another app came forward before the key was sent, so nothing was sent"));
         }
+        // Again after the last reads, before the cancellation and deadline check: a read only, so nothing slow comes between
+        // the last check on the app and the key.
+        before_send()?;
         go("press")?;
         input::press(&combo, route).map_err(Failure::delivered)
     })
