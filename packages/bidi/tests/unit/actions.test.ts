@@ -31,7 +31,7 @@ type PageAnswer = { readonly value: unknown } | { readonly exception: string };
  * name and arguments (a node op as `op` with the op's name first), and every
  * other script with `script`. Input goes through and is recorded in `inputs`.
  */
-function scriptedTab(answer: (name: string, args: unknown[]) => PageAnswer | Promise<PageAnswer>, script: () => unknown): { tab: Tab; inputs: unknown[] } {
+function scriptedTab(answer: (name: string, args: unknown[]) => PageAnswer | Promise<PageAnswer>, script: () => unknown, syncFrameBeforeWheel = false): { tab: Tab; inputs: unknown[] } {
   let receive: (message: string) => void = () => undefined;
   const inputs: unknown[] = [];
   const reply = (id: number, result: unknown): void => queueMicrotask(() => receive(JSON.stringify({ type: 'success', id, result })));
@@ -59,7 +59,7 @@ function scriptedTab(answer: (name: string, args: unknown[]) => PageAnswer | Pro
     onClose: () => undefined,
     close: () => undefined,
   };
-  return { tab: new Tab(new BidiConnection(transport), 'top'), inputs };
+  return { tab: new Tab(new BidiConnection(transport), 'top', undefined, syncFrameBeforeWheel), inputs };
 }
 
 /** A budget of one second for an action named `label`. */
@@ -244,6 +244,109 @@ describe('dragTo', () => {
     expect(buttons(inputs)).toEqual([]);
   });
 
+  it('runs htmlDrag inside the iframe document with frame-local coordinates when source and target share a frame', async () => {
+    let receive: (message: string) => void = () => undefined;
+    const calls: { context: string; name: string; args: unknown[] }[] = [];
+    const transport: BidiTransport = {
+      send: (message) => {
+        const { id, method, params } = JSON.parse(message) as {
+          id: number;
+          method: string;
+          params: { target?: { context: string }; arguments?: { value: string }[]; functionDeclaration?: string };
+        };
+        const reply = (result: unknown): void => queueMicrotask(() => receive(JSON.stringify({ type: 'success', id, result })));
+        if (method === 'input.performActions') return reply({});
+        const [name, json] = params.arguments ?? [];
+        if (params.functionDeclaration !== LIBRARY_CALL || name === undefined || json === undefined) {
+          return reply({ type: 'success', result: { type: 'null' }, realm: 'r' });
+        }
+        const context = params.target?.context ?? '';
+        const args = JSON.parse(json.value) as unknown[];
+        const opName = name.value === 'op' ? String(args[1]) : name.value;
+        const opArgs = name.value === 'op' ? ((args[2] as unknown[] | undefined) ?? []) : args;
+        calls.push({ context, name: opName, args: opArgs });
+        let value: unknown = null;
+        if (opName === 'probeActionable') {
+          value =
+            args[0] === 'n1'
+              ? { ok: true, point: { x: 20, y: 30 }, ownBox: { x: 10, y: 20, width: 20, height: 20 } }
+              : { ok: true, point: { x: 70, y: 30 }, ownBox: { x: 60, y: 20, width: 20, height: 20 } };
+        } else if (opName === 'frameBox') value = { x: 100, y: 200, hit: true };
+        else if (opName === 'prepareHtmlDrag') value = 'e2e-drag:1';
+        else if (opName === 'htmlDrag') value = 'dropped';
+        reply({ type: 'success', result: { type: 'string', value: JSON.stringify(value) }, realm: 'r' });
+      },
+      onMessage: (handler) => {
+        receive = handler;
+      },
+      onClose: () => undefined,
+      close: () => undefined,
+    };
+    const tab = new Tab(new BidiConnection(transport), 'top');
+    tab.linkFrame('iframe-1', 'top', '#dnd');
+    const src = { tab, context: 'iframe-1', pageId: 'n1' };
+    const dst = { tab, context: 'iframe-1', pageId: 'n2' };
+    const context = { projectRoot: '.', home: () => dst };
+    await performOnNode(context, src, { kind: 'dragTo', target: { id: 'n2', revision: 'r1' } }, budgetFor('dragTo'));
+    const prepareCall = calls.find((c) => c.name === 'prepareHtmlDrag');
+    const htmlDragCall = calls.find((c) => c.name === 'htmlDrag');
+    expect(prepareCall).toEqual({ context: 'iframe-1', name: 'prepareHtmlDrag', args: [20, 30, 'n1'] });
+    expect(htmlDragCall).toEqual({ context: 'iframe-1', name: 'htmlDrag', args: [20, 30, 70, 30, 'e2e-drag:1'] });
+  });
+
+  it('reacquires the source point before mouse.down when htmlDrag falls back after target scrolling', async () => {
+    let receive: (message: string) => void = () => undefined;
+    const inputs: unknown[] = [];
+    let sourceProbes = 0;
+    const transport: BidiTransport = {
+      send: (message) => {
+        const { id, method, params } = JSON.parse(message) as {
+          id: number;
+          method: string;
+          params: { target?: { context: string }; arguments?: { value: string }[]; functionDeclaration?: string };
+        };
+        const reply = (result: unknown): void => queueMicrotask(() => receive(JSON.stringify({ type: 'success', id, result })));
+        if (method === 'input.performActions') {
+          inputs.push(params);
+          return reply({});
+        }
+        const [name, json] = params.arguments ?? [];
+        if (params.functionDeclaration !== LIBRARY_CALL || name === undefined || json === undefined) {
+          return reply({ type: 'success', result: { type: 'null' }, realm: 'r' });
+        }
+        const args = JSON.parse(json.value) as unknown[];
+        const opName = name.value === 'op' ? String(args[1]) : name.value;
+        let value: unknown = null;
+        if (opName === 'probeActionable') {
+          if (args[0] === 'n1') {
+            sourceProbes += 1;
+            // Second probe after target scrolling scrolled the page returns the source's fresh viewport coordinates.
+            value =
+              sourceProbes === 1
+                ? { ok: true, point: { x: 20, y: 30 }, ownBox: { x: 10, y: 20, width: 20, height: 20 } }
+                : { ok: true, point: { x: 20, y: 180 }, ownBox: { x: 10, y: 170, width: 20, height: 20 } };
+          } else {
+            value = { ok: true, point: { x: 120, y: 280 }, ownBox: { x: 110, y: 270, width: 20, height: 20 } };
+          }
+        } else if (opName === 'prepareHtmlDrag') value = 'e2e-drag:1';
+        else if (opName === 'htmlDrag') value = 'none';
+        reply({ type: 'success', result: { type: 'string', value: JSON.stringify(value) }, realm: 'r' });
+      },
+      onMessage: (handler) => {
+        receive = handler;
+      },
+      onClose: () => undefined,
+      close: () => undefined,
+    };
+    const tab = new Tab(new BidiConnection(transport), 'top');
+    const src = { tab, context: 'top', pageId: 'n1' };
+    const dst = { tab, context: 'top', pageId: 'n2' };
+    const context = { projectRoot: '.', home: () => dst };
+    await performOnNode(context, src, { kind: 'dragTo', target: { id: 'n2', revision: 'r1' } }, budgetFor('dragTo'));
+    expect(sourceProbes).toBe(2);
+    expect(pointer(inputs)).toEqual(['move 20,30', 'move 20,180', 'pointerDown', 'move 70,230', 'move 120,280', 'move 120,280', 'pointerUp']);
+  });
+
   it('translates an iframe element probe point through its frame offset before clicking', async () => {
     let receive: (message: string) => void = () => undefined;
     const frameChecks: unknown[] = [];
@@ -405,5 +508,56 @@ describe('a wait whose page call waits for the library', () => {
     setTimeout(release, 375);
     await expect(scrolled).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
     expect(calls).toEqual([]);
+  });
+});
+
+describe('wheel swipe', () => {
+  it('skips pre-wheel frame sync on Chromium and runs sandboxed frame sync before wheel on Firefox', async () => {
+    const record = async (syncFrameBeforeWheel: boolean): Promise<string[]> => {
+      const events: string[] = [];
+      const { tab } = scriptedTab(
+        (name) => {
+          events.push(`page:${name}`);
+          if (name === 'metrics') return { value: { width: 800, height: 600 } };
+          return { value: null };
+        },
+        () => ({ type: 'null' }),
+        syncFrameBeforeWheel,
+      );
+      const originalSend = tab.connection.send.bind(tab.connection);
+      vi.spyOn(tab.connection, 'send').mockImplementation((method, params) => {
+        if (method === 'script.callFunction') {
+          const sandbox = (params as { target?: { sandbox?: string } }).target?.sandbox;
+          if (sandbox !== undefined) events.push(`sandbox:${sandbox}`);
+        } else if (method === 'input.performActions') {
+          const actions = (params as { actions: { type: string }[] }).actions;
+          events.push(`input:${actions.map((action) => action.type).join(',')}`);
+        }
+        return originalSend(method, params);
+      });
+      await performAtPoint(tab, { x: 100, y: 120 }, { kind: 'swipe', direction: 'down' }, budgetFor('swipe'));
+      return events;
+    };
+
+    expect(await record(false)).toEqual(['page:metrics', 'input:pointer,wheel', 'page:nextFrame']);
+    expect(await record(true)).toEqual(['page:metrics', 'sandbox:e2e-frame', 'input:pointer,wheel', 'page:nextFrame']);
+  });
+
+  it('caps a stalled pre-wheel frame sync below the call budget so wheel still dispatches', async () => {
+    const { tab, inputs } = scriptedTab(
+      (name) => (name === 'metrics' ? { value: { width: 800, height: 600 } } : { value: null }),
+      () => ({ type: 'null' }),
+      true,
+    );
+    const originalSend = tab.connection.send.bind(tab.connection);
+    vi.spyOn(tab.connection, 'send').mockImplementation((method, params) => {
+      if (method === 'script.callFunction' && (params as { target?: { sandbox?: string } }).target?.sandbox === 'e2e-frame') {
+        return new Promise(() => undefined);
+      }
+      return originalSend(method, params);
+    });
+    const budget = new Budget({ signal: new AbortController().signal, timeoutMs: 120, origin: 'test' }, 'swipe');
+    await budget.run(() => performAtPoint(tab, { x: 100, y: 120 }, { kind: 'swipe', direction: 'down' }, budget));
+    expect(inputs).toHaveLength(1);
   });
 });

@@ -655,6 +655,8 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
     let evidenceTried = false;
     const captureEvidence = async (): Promise<void> => {
       if (failure === undefined || evidenceTried || openSession === null || this.interruptSignal.aborted) return;
+      // An exploration refused before its first step would capture an unrelated screen.
+      if (inMemory !== undefined && failure.code === 'UNSUPPORTED_CAPABILITY' && steps.all().length === 0) return;
       evidenceTried = true;
       const evidence = await captureFailureEvidence({
         session: openSession,
@@ -718,6 +720,12 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
       session.appLog.route((event, at) => {
         if (heldTools?.runningCall !== true) {
           steps.recordAppEvent(event, at);
+          return;
+        }
+
+        // While `e2e mcp` runs a call on the held test, the trace leaves the app's lines out; `app.logs` keeps them, since the call's code reads the test's.
+        if (event.kind === 'log') {
+          steps.appLogs.push(event.entry, at);
         }
       });
       // A download is the attempt's whoever triggered it: a held test's tool call included.
@@ -787,6 +795,7 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
       };
       const { fixtures: builtIns, agentRuntime } = createFixtures({
         ...environment,
+        onDeprecatedFixture: this.options.onTargetNotice ?? notice,
         contextOwner: { kind: 'test', contexts: new MadeContexts(environment, {
           guests: guests.offer,
           sessions: consumedSessions(pair.options),
@@ -912,7 +921,7 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
           // poll it left running is not one.
           const notAwaited = await abandonNotAwaited();
           if (isRuntimeSkip(cause)) throw cause;
-          for (const secondary of [...notAwaited, soft.close()]) {
+          for (const secondary of [...notAwaited, soft.close(redact)]) {
             if (secondary !== undefined) {
               secondaryErrors.push(serializeError(secondary, { phase: 'body', projectRoot: this.config.projectRoot, redact }));
             }
@@ -926,7 +935,7 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
         if (notAwaited !== undefined) throw notAwaited;
         // Soft failures fail the attempt once the body has settled, before
         // `afterEach`; a soft matcher in a hook finds collection closed and throws.
-        const softFailure = soft.close();
+        const softFailure = soft.close(redact);
         if (softFailure !== undefined) throw softFailure;
       };
 
@@ -988,7 +997,7 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
       // with the collection closed either way, and a soft matcher in a hook
       // throws. A soft failure is sticky: it fails an attempt that then
       // skipped, and sits beside a timeout or interrupt that came first.
-      const lateSoft = soft.close();
+      const lateSoft = soft.close(redact);
       if (lateSoft !== undefined) {
         recordFailure(lateSoft, 'body');
         await captureEvidence();
@@ -1072,10 +1081,12 @@ export class TargetExecutor extends WorkerEngine implements SerialHost {
         record.cleanup = 'failed';
         secondaryErrors.push(serializeError(cause, { phase: 'cleanup', projectRoot: this.config.projectRoot, redact }));
       }
-      // What a shared session's app logs from here waits for the next member.
-      openSession?.appLog.route(undefined);
+      // What a shared session's app logs from here waits for the next member,
+      // as the trace's alone: that member's `app.logs` starts empty.
+      openSession?.appLog.route(undefined, { traceOnly: true });
       openSession?.downloads.route(undefined);
       openSession?.screens.route(undefined);
+      steps.appLogs.close();
     }
 
     // Size and digest land asynchronously; the record is read right after.

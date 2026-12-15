@@ -12,9 +12,11 @@
  */
 
 import {
-  Deadline,
   FIRST_SCREEN,
-  pollCondition,
+  OperationQueue,
+  raceAbort,
+  rejectUnknownOptions,
+  resolveNavigationUrl,
   sleep,
   TestError,
   type EngineApp,
@@ -37,7 +39,9 @@ import {
   type ViewportPoint,
   type ViewportSize,
 } from '@e2e-dev/core/engine';
+import type { AppOpenOptions } from '@e2e-dev/core';
 import { prefersBase64Transfer } from '@e2e-dev/dom';
+import type { AppLogBody } from './app-log.ts';
 import { performAtPoint, performOnNode, pressKey, scrollTabTo, swipeTab, typeText, type ActionContext } from './actions.ts';
 import { Budget, answerOr, answerWithin, withBudget } from './budget.ts';
 import { screenshotPng, withPixels } from './capture.ts';
@@ -57,6 +61,18 @@ import type { BidiWorker } from './worker.ts';
 const TRACE_READ_MS = 1_000;
 /** How long a tab gets to say its document's title, as a window of `@e2e-dev/electron` does. */
 const TITLE_MS = 1_000;
+/**
+ * How many log entries of each kind of contexts not yet judged the handle
+ * holds while it creates a tab: past it the oldest of that kind go, so
+ * chatter never pushes an error out.
+ */
+const HELD_LOG_LIMIT = 500;
+
+/**
+ * What a page logs, in the groups `app.logs` and `app.errors` keep apart: an
+ * error nothing caught, a console error or warning, and any other console line.
+ */
+type PageLogKind = 'pageError' | 'errorOrWarning' | 'infoOrDebug';
 
 /** A top-level browsing context the browser reported created. */
 interface CreatedTab {
@@ -69,7 +85,7 @@ export class BidiSurface implements EngineDisposable {
   private userContext: string | undefined;
   /** Created user context whose initial `setViewport` is still in flight; tracked for teardown without exposing an unsized context to `requireUserContext()`. */
   private pendingUserContext: string | undefined;
-  /** User-context replacement currently in flight (`clearState` / `setStorage`), so `resize` waits for the new context instead of failing mid-swap. */
+  /** User-context replacement currently in flight (`context.storage.clear()` or `context.storage.set()`), so `resize` waits for the new context instead of failing mid-swap. */
   private replacing: Promise<void> | undefined;
   private readonly tabs = new TabSet();
   /**
@@ -79,8 +95,14 @@ export class BidiSurface implements EngineDisposable {
    */
   private creating = 0;
   private heldCreations: CreatedTab[] = [];
-  /** The tab being opened for a navigation that had none to go to, shared by the calls that wait for it. */
-  private pendingTab: Promise<Tab> | undefined;
+  /**
+   * The frames and log entries of contexts no tab holds yet, while a tab is
+   * being created: a popup's created event waits in `heldCreations`, so its
+   * frames and what it logged meanwhile wait here, and go to it once it is
+   * adopted. What no adopted tab holds then is another handle's, or no one's.
+   */
+  private heldFrames: { readonly parent: string; readonly context: string; closed: boolean }[] = [];
+  private heldLogs: { readonly context: string; readonly kind: PageLogKind; readonly entry: AppLogBody }[] = [];
   /** Tabs the engine opened for itself (a restore's storage seeding): never the handle's. */
   private readonly ownContexts = new Set<string>();
   private readonly dialogs: DialogRouter;
@@ -111,7 +133,7 @@ export class BidiSurface implements EngineDisposable {
 
   // --- the handle's lifecycle ---
 
-  /** Opens the handle's user context and its first tab. */
+  /** Opens the handle's user context. */
   async open(): Promise<void> {
     await this.openUserContext(this.generation);
   }
@@ -169,8 +191,11 @@ export class BidiSurface implements EngineDisposable {
     return this.tabs.open.find((tab) => tab.holds(context));
   }
 
+  /** A frame created in `parent`: added to the tab that holds it, or held while a tab is being created, since `parent` may be a popup still waiting there. */
   frameCreated(parent: string, context: string): void {
-    this.topLevelOf(parent)?.addFrame(context);
+    const tab = this.topLevelOf(parent);
+    if (tab !== undefined) tab.addFrame(context);
+    else if (this.creating > 0) this.heldFrames.push({ parent, context, closed: false });
   }
 
   /** A top-level context created in some user context: one of this handle's is held while the engine creates its own, else adopted. */
@@ -182,6 +207,10 @@ export class BidiSurface implements EngineDisposable {
 
   contextDestroyed(context: string): void {
     this.heldCreations = this.heldCreations.filter((held) => held.context !== context);
+    // A held frame that closed still names the tab of what it logged meanwhile, though it joins no tab.
+    for (const held of this.heldFrames) {
+      if (held.context === context) held.closed = true;
+    }
     this.ownContexts.delete(context);
     const tab = this.tabs.open.find((each) => each.context === context);
     if (tab === undefined) {
@@ -210,13 +239,32 @@ export class BidiSurface implements EngineDisposable {
     this.emit({ type: 'navigation', line: tab === this.tabs.shown ? `navigated to ${url}` : `a background tab navigated to ${url}` });
   }
 
-  /** A log entry of one of the handle's documents: the console's, or an error nothing in the page caught. */
-  logged(entry: { readonly type: string; readonly level: string; readonly text: string }): void {
-    if (entry.type === 'javascript') {
-      this.emit({ type: 'pageError', text: entry.text });
+  /**
+   * A log entry of the document `context` names: the console's, or an error
+   * nothing in the page caught, with the tab it came from. One of a popup of
+   * this handle's user context that no tab holds yet, or of a frame in one,
+   * is held while a tab is being created, and dropped otherwise.
+   */
+  logged(context: string, entry: AppLogBody | undefined): void {
+    if (entry === undefined) return;
+    const tab = this.topLevelOf(context);
+    if (tab === undefined) {
+      // The worker hands an entry no handle's tab holds to every handle, so one of another handle's popup must not
+      // take the place of this handle's own.
+      let top = context;
+      for (let frame = this.heldFrames.find((held) => held.context === top); frame !== undefined; frame = this.heldFrames.find((held) => held.context === top)) top = frame.parent;
+      if (this.creating > 0 && this.heldCreations.some((held) => held.context === top)) {
+        const kind = entry.type === 'pageError' ? 'pageError' : entry.level === 'error' || entry.level === 'warning' ? 'errorOrWarning' : 'infoOrDebug';
+        this.heldLogs.push({ context, kind, entry });
+        if (this.heldLogs.filter((each) => each.kind === kind).length > HELD_LOG_LIMIT) {
+          this.heldLogs.splice(this.heldLogs.findIndex((each) => each.kind === kind), 1);
+        }
+      }
+
       return;
     }
-    this.emit({ type: 'console', level: entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warning' : 'info', text: entry.text });
+
+    this.emit({ ...entry, screenId: this.tabs.idOf(tab), ...(this.tabs.isFirst(tab) ? { firstScreen: true } : {}) });
   }
 
   /** The browser's connection closed: every call of the handle fails from now on. */
@@ -229,7 +277,7 @@ export class BidiSurface implements EngineDisposable {
   private adoptPopup(info: CreatedTab): void {
     if (info.userContext !== this.userContext || this.ownContexts.has(info.context)) return;
     if (this.tabs.open.some((tab) => tab.context === info.context)) return;
-    const tab = new Tab(this.connection(), info.context, (atOrigin) => this.worker.foreground.notePointer(atOrigin));
+    const tab = new Tab(this.connection(), info.context, (atOrigin) => this.worker.foreground.notePointer(atOrigin), this.worker.options.browser === 'firefox');
     this.tabs.add(tab, 'app');
     this.emit({ type: 'navigation', line: `the app opened a new tab${info.url === '' || info.url === 'about:blank' ? '' : ` at ${info.url}`}` });
   }
@@ -248,14 +296,29 @@ export class BidiSurface implements EngineDisposable {
       this.creating -= 1;
       if (this.creating === 0) {
         const held = this.heldCreations;
+        const frames = this.heldFrames;
+        const logs = this.heldLogs;
         this.heldCreations = [];
+        this.heldFrames = [];
+        this.heldLogs = [];
         for (const info of held) this.adoptPopup(info);
+        // A frame is created after its parent, so each one's tab is known by its turn.
+        for (const { parent, context, closed } of frames) {
+          if (!closed) this.frameCreated(parent, context);
+        }
+
+        const parents = new Map(frames.map(({ parent, context }) => [context, parent]));
+        for (const { context, entry } of logs) {
+          let owner = context;
+          for (let parent = parents.get(owner); this.topLevelOf(owner) === undefined && parent !== undefined; parent = parents.get(owner)) owner = parent;
+          this.logged(owner, entry);
+        }
       }
     }
   }
 
   /**
-   * Makes the handle's user context and its first tab, for `generation`: once
+   * Makes the handle's user context, for `generation`: once
    * a newer one took over (the handle closed, or its state was cleared again),
    * it removes what it made and changes nothing.
    */
@@ -281,9 +344,6 @@ export class BidiSurface implements EngineDisposable {
     this.pendingUserContext = undefined;
     // From here the context is sized and owned by the surface: whoever takes over removes it.
     this.userContext = userContext;
-    const tab = await this.newTab(generation);
-    if (generation !== this.generation) throw superseded();
-    this.tabs.startOver(tab);
   }
 
   /**
@@ -296,7 +356,7 @@ export class BidiSurface implements EngineDisposable {
    * it and gives the front back before the next turn.
    */
   private async newTab(generation = this.generation, background = false, budget?: Budget): Promise<Tab> {
-    if (background) return await this.setUpTab(generation, true);
+    if (background) return await this.setUpTab(generation, true, budget);
     return await this.worker.foreground.inInputTurn(async () => {
       budget?.check();
       const tab = await this.setUpTab(generation, false);
@@ -313,11 +373,17 @@ export class BidiSurface implements EngineDisposable {
     });
   }
 
-  private async setUpTab(generation: number, background: boolean): Promise<Tab> {
+  private async setUpTab(generation: number, background: boolean, budget?: Budget): Promise<Tab> {
     if (generation !== this.generation) throw superseded();
+    budget?.check();
     const context = await this.createContext(background);
-    if (generation !== this.generation) throw superseded();
-    const tab = new Tab(this.connection(), context, (atOrigin) => this.worker.foreground.notePointer(atOrigin));
+    if (generation !== this.generation || (budget !== undefined && !budget.live())) {
+      // A timed-out create may answer after close, which keeps this user context alive.
+      await this.connection().send('browsingContext.close', { context, promptUnload: false }).catch(() => undefined);
+      budget?.check();
+      throw superseded();
+    }
+    const tab = new Tab(this.connection(), context, (atOrigin) => this.worker.foreground.notePointer(atOrigin), this.worker.options.browser === 'firefox');
     this.tabs.add(tab, background ? 'blank' : 'attempt');
     try {
       // Firefox shares one window pointer across tabs, so a tab opened after a pointer move sees a hover where the previous tab left it. Chromium isolates each tab's pointer, and Firefox needs no reset while the pointer is still at `(0, 0)`.
@@ -386,31 +452,52 @@ export class BidiSurface implements EngineDisposable {
     await withBudget(call, 'back', (budget) => tab.exclusive(() => tab.navigating(() => traverseHistory(() => this.connection(), tab, -1, budget))));
   }
 
-  /** `restart`: closes every tab of the handle and opens a blank one, keeping cookies and storage. */
-  async restart(call: EngineCall): Promise<void> {
-    await withBudget(call, 'app.restart', async (budget) => {
-      const { generation } = this;
-      const old = [...this.tabs.open];
-      // Each command goes through the budget: once the step ended, nothing more reaches the browser.
-      const tab = await budget.send(() => this.newTab(generation, false, budget));
-      // A teardown can land between the tab's last check and here: then the handle has moved on.
-      if (generation !== this.generation) throw superseded();
-      try {
-        // The step may have ended while the tab opened: then it shows nothing and keeps no tab the step did not finish.
-        budget.check();
-      } catch (cause) {
-        this.tabs.drop(tab);
-        await this.closeContext(tab).catch(() => undefined);
-        throw cause;
+  private readonly lifecycle = new OperationQueue();
+
+  /** The caller's budget includes queue admission. The queue retains ownership of a dispatched mutation. */
+  private mutate(call: EngineCall, label: string, work: (budget: Budget) => Promise<void>): Promise<void> {
+    return withBudget(call, label, (budget) => this.lifecycle.run(() => {
+      budget.check();
+      return work(budget);
+    }, call.signal));
+  }
+
+  /** Activate the first tab or open the configured URL, keeping this user context on restart. */
+  openApp(given: unknown, call: EngineCall): Promise<void> {
+    return this.mutate(call, 'app.open', async (budget) => {
+      const options = given as AppOpenOptions | undefined;
+      rejectUnknownOptions('app.open', options, ['restart']);
+      if (!options?.restart && this.tabs.firstOpen) {
+        const first = this.tabs.named(FIRST_SCREEN);
+        if (!first.needsNavigation) {
+          if (first !== this.tabs.shown) {
+            const current = { ...call, timeoutMs: budget.deadline.remaining() };
+            await this.showTab(first, current);
+          }
+          return;
+        }
+        await budget.send(() => this.closeContext(first));
       }
-      this.tabs.startOver(tab);
-      for (const each of old) await budget.send(() => this.closeContext(each));
+      const url = resolveNavigationUrl(this.app.base?.href ?? '', this.app.base).url;
+      if (options?.restart) await this.closeTabs(budget);
+      await this.navigateTab(url, 'interactive', { ...call, screenId: FIRST_SCREEN }, budget);
     });
   }
 
+  /** `closeApp`: closes every tab of the handle and keeps its user context, cookies and storage with it; the next navigation opens a fresh first tab. */
+  closeApp(call: EngineCall): Promise<void> {
+    return this.mutate(call, 'context.close', (budget) => this.closeTabs(budget));
+  }
+
+  /** Close the tabs as part of a close or restart already in the queue. */
+  private async closeTabs(budget: Budget): Promise<void> {
+    this.generation += 1;
+    for (const each of this.tabs.open.slice()) await budget.send(() => this.closeContext(each));
+  }
+
   /** `reset`: a fresh user context, with nothing of the handle's cookies, storage, or tabs. */
-  async reset(call: EngineCall): Promise<void> {
-    await withBudget(call, 'app.clearState', () => this.replaceUserContext());
+  reset(call: EngineCall): Promise<void> {
+    return this.mutate(call, 'context.storage.clear', () => this.replaceUserContext());
   }
 
   /** `resize`: the viewport of every open tab, and of each one that opens after it. */
@@ -429,31 +516,49 @@ export class BidiSurface implements EngineDisposable {
   }
 
   /** `goto()` and `navigate`: the call's tab navigates to `url` and the step named `label` ends once the page loaded (`complete`) or its DOM is parsed (`interactive`). */
-  async navigate(url: string, wait: 'complete' | 'interactive', call: EngineCall, label: string): Promise<void> {
-    await withBudget(call, label, async (budget) => {
-      const tab = await this.tabToNavigate(call, budget);
-      await tab.exclusive(() =>
-        tab.navigating(async () => {
-          try {
-            await budget.send(() => this.connection().send('browsingContext.navigate', { context: tab.context, url, wait }));
-          } catch (cause) {
-            throw unreachable(cause);
+  navigate(url: string, wait: 'complete' | 'interactive', call: EngineCall, label: string): Promise<void> {
+    const run = (budget: Budget) => this.navigateTab(url, wait, call, budget);
+    return call.screenId === undefined || call.screenId === FIRST_SCREEN ? this.mutate(call, label, run) : withBudget(call, label, run);
+  }
+
+  /** Navigate inside the lifecycle queue when this call can open the first tab. */
+  private async navigateTab(url: string, wait: 'complete' | 'interactive', call: EngineCall, budget: Budget): Promise<void> {
+    const tab = await this.tabToNavigate(call, budget);
+    await tab.exclusive(() =>
+      tab.navigating(async () => {
+        // Drop an uncommitted initial tab synchronously on abort so a caller released by an outer timeout race never observes it as open.
+        const dropUncommitted = (): void => {
+          if (tab.needsNavigation) this.tabs.drop(tab);
+        };
+        if (tab.needsNavigation) call.signal.addEventListener('abort', dropUncommitted, { once: true });
+        try {
+          const navigate = () => budget.send(() => this.connection().send('browsingContext.navigate', { context: tab.context, url, wait }));
+          await (tab.needsNavigation ? raceAbort(navigate, call.signal, 'initial navigation') : navigate());
+          budget.check();
+          tab.needsNavigation = false;
+        } catch (cause) {
+          if (tab.needsNavigation) {
+            this.tabs.drop(tab);
+            await this.closeContext(tab).catch(() => undefined);
           }
-          tab.keyboard.reset();
-          tab.mouse.reset();
-        }),
-      );
-    });
+          throw unreachable(cause);
+        } finally {
+          call.signal.removeEventListener('abort', dropUncommitted);
+        }
+        tab.keyboard.reset();
+        tab.mouse.reset();
+      }),
+    );
   }
 
-  /** `context.reload()`: the tab's document loaded again. */
+  /** `screen.reload()`: the tab's document loaded again. */
   async reload(tab: Tab, call: EngineCall): Promise<void> {
-    await withBudget(call, 'context.reload', (budget) => tab.exclusive(() => tab.navigating(() => budget.send(() => this.connection().send('browsingContext.reload', { context: tab.context, wait: 'complete' })))));
+    await withBudget(call, 'screen.reload', (budget) => tab.exclusive(() => tab.navigating(() => budget.send(() => this.connection().send('browsingContext.reload', { context: tab.context, wait: 'complete' })))));
   }
 
-  /** `context.back()` and `context.forward()`: the tab's history entry `delta` away, once it loaded. */
+  /** `screen.back()` and `screen.forward()`: the tab's history entry `delta` away, once it loaded. */
   async traverse(tab: Tab, delta: number, call: EngineCall): Promise<void> {
-    await withBudget(call, delta < 0 ? 'context.back' : 'context.forward', (budget) => tab.exclusive(() => tab.navigating(() => traverseHistory(() => this.connection(), tab, delta, budget))));
+    await withBudget(call, delta < 0 ? 'screen.back' : 'screen.forward', (budget) => tab.exclusive(() => tab.navigating(() => traverseHistory(() => this.connection(), tab, delta, budget))));
   }
 
   // --- saved sessions ---
@@ -466,8 +571,9 @@ export class BidiSurface implements EngineDisposable {
 
   /** `storage.set`: a fresh user context with the snapshot's cookies and storage, replacing everything of the handle's. */
   async setStorage(storage: EngineStorageData, call: EngineCall): Promise<void> {
-    const data = readState(new Uint8Array(await storage.data.arrayBuffer()));
-    await withBudget(call, 'state restore', async () => {
+    await this.mutate(call, 'state restore', async (budget) => {
+      const data = readState(new Uint8Array(await storage.data.arrayBuffer()));
+      budget.check();
       await this.replaceUserContext();
       const generation = this.generation;
       const userContext = this.requireUserContext();
@@ -531,7 +637,7 @@ export class BidiSurface implements EngineDisposable {
       const tab = this.readTab(call);
       if (tab === undefined) return [];
       const { nodes, screen } = await locateInTab(tab, this.readContext(), expression, Date.now() + budget.deadline.remaining());
-      if (this.listeners.traced === true) this.emit({ type: 'snapshot', snapshot: screen });
+      if (this.listeners.traced === true && screen !== undefined) this.emit({ type: 'snapshot', snapshot: screen });
       return nodes;
     });
   }
@@ -574,25 +680,18 @@ export class BidiSurface implements EngineDisposable {
     return tab;
   }
 
-  /**
-   * The tab a navigation goes to: `tabFor`, but a call with none to go to
-   * (it names no screen and none is shown, or names the first and none is
-   * open) opens a blank one, shown, and the first where `TabSet.add` says so.
-   */
+  /** A navigation can reopen the first tab, or open an active tab when there is none. Other closed tabs stay closed. */
   private async tabToNavigate(call: Pick<EngineCall, 'screenId'>, budget: Budget): Promise<Tab> {
-    const none = call.screenId === undefined ? this.tabs.shown === undefined : call.screenId === FIRST_SCREEN && !this.tabs.anyOpen;
+    const none = call.screenId === undefined ? this.tabs.shown === undefined : call.screenId === FIRST_SCREEN && !this.tabs.firstOpen;
     if (!none) return this.tabFor(call);
-    if (this.pendingTab !== undefined) return await this.pendingTab;
-    const pending = budget.send(() => this.newTab(this.generation, false, budget)).then((tab) => {
-      this.tabs.show(tab);
-      return tab;
-    });
-    const settled = (): void => {
-      if (this.pendingTab === pending) this.pendingTab = undefined;
-    };
-    this.pendingTab = pending;
-    pending.then(settled, settled);
-    return await pending;
+    const { generation } = this;
+    // A late create owns its own cleanup, so a stalled browser cannot block a subsequent close.
+    const tab = await budget.run(() => budget.send(() => this.newTab(generation, false, budget)));
+    tab.needsNavigation = true;
+    if (generation !== this.generation) throw superseded();
+    if (call.screenId === FIRST_SCREEN) this.tabs.startOver(tab);
+    else this.tabs.show(tab);
+    return tab;
   }
 
   /**
@@ -699,31 +798,11 @@ export class BidiSurface implements EngineDisposable {
     await withBudget(call, 'close tab', () => this.closeContext(tab));
   }
 
-  /** Runs `trigger` and waits for a tab the app opens, then shows it. */
-  async waitForPopup(trigger: () => Promise<void>, call: EngineCall): Promise<Tab> {
-    const before = new Set(this.tabs.open);
-    const deadline = new Deadline(call.timeoutMs);
-    await trigger();
-    let opened: Tab | undefined;
-    await pollCondition({
-      deadline,
-      signal: call.signal,
-      negated: false,
-      evaluate: () => {
-        opened = this.tabs.open.find((tab) => !before.has(tab));
-        return Promise.resolve(opened !== undefined);
-      },
-      onTimeout: () => new TestError('ACTION_FAILED', `no tab opened within ${call.timeoutMs}ms`),
-    });
-    if (opened === undefined) throw invalidState('the tab was lost');
-    this.tabs.show(opened);
-    return opened;
-  }
-
   /** `screens.list`: the open tabs as screens, in the order they opened. A tab that closes while it is read is left out. */
   async listScreens(call: EngineCall): Promise<readonly EngineScreen[]> {
     return await withBudget(call, 'screens', async () => {
       const read = await Promise.all(this.tabs.open.map((tab) => this.describe(tab, call)));
+      if (call.screenId !== undefined && !read.some(Boolean)) throw invalidState(NO_TAB_OPEN);
       return read.filter((screen) => screen !== undefined);
     });
   }
@@ -753,11 +832,11 @@ export class BidiSurface implements EngineDisposable {
     await this.closeOne(this.tabFor({ screenId: id }), call);
   }
 
-  /** `screens.open`: a blank tab behind the others, which no call goes to until one names it. With no tab shown a first, shown tab opens before it, so the new one is never the tab `screen` stays on. */
+  /** Opens a background tab only while the app has a tab in front. */
   async openScreen(call: EngineCall): Promise<EngineScreen> {
     return await withBudget(call, 'new screen', async (budget) => {
-      if (this.tabs.shown === undefined) await this.tabToNavigate({}, budget);
-      const tab = await this.newTab(this.generation, true);
+      if (this.tabs.shown === undefined) throw invalidState(NO_TAB_OPEN);
+      const tab = await this.newTab(this.generation, true, budget);
       return { id: this.tabs.idOf(tab), title: '', location: 'about:blank', focused: this.tabs.shown === tab, first: this.tabs.isFirst(tab) };
     });
   }
