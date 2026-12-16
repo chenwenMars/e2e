@@ -424,7 +424,7 @@ await screen.getByRole('row').nth(2).getByRole('checkbox').check();
 | [`screen.startRecording`](#screen-startrecording) | `Promise<void>` |
 | [`screen.stopRecording`](#screen-stoprecording) | `Promise<readonly [RecordedVideo, ...RecordedVideo[]]>` |
 
-Available from `e2e` 0.27.0. These methods replace the old
+These methods replace the old
 [`app` calls](/reference/app#migration). Reports use the
 `screen` method names.
 
@@ -451,7 +451,7 @@ await screen.navigate('https://example.com/login', { timeout: 60_000 }); // defa
 On [web](/reference/web#navigate), it
 waits for `DOMContentLoaded`, as does the initial navigation in `app.open()`.
 Images may still be loading. Use a locator to wait for the control you need.
-The only option is `timeout`.
+On web, pass [`waitUntil`](/reference/web#navigate) alongside `timeout` to wait for `load` or `networkidle`.
 
 On a browser it opens the first tab if it was closed or never opened. It opens
 the app as [`app.open()`](/reference/app#open) does. On a device, a path
@@ -480,7 +480,7 @@ await screen.back({ timeout: 10_000 }); // default: actionTimeout (30 seconds)
 | Throws | When |
 | --- | --- |
 | `APP_NOT_OPEN` | The engine reported invalid state. |
-| `ACTION_FAILED` | The operation failed or timed out, or the tab or window has no page to go back to. On `web()`, that check is available from `@e2e-dev/web` 0.18.0; earlier releases resolve without moving. |
+| `ACTION_FAILED` | The operation failed or timed out, or the tab or window has no page to go back to. |
 | `UNSUPPORTED_CAPABILITY` | The engine has no back navigation. |
 
 #### `screen.screenshot`
@@ -501,8 +501,7 @@ const header = await screen.screenshot({ clip: { x: 0, y: 0, width: 1280, height
 
 - `fullPage` captures the whole scrollable page. It needs an engine that
   can capture beyond the viewport: the web and Electron engines can, the
-  mobile and desktop engines can't. It needs `@e2e-dev/web` 0.18.0 or
-  `@e2e-dev/electron` 0.2.0.
+  mobile and desktop engines can't.
 - `clip` keeps one rectangle in CSS pixels, measured from the viewport's
   top-left corner, or from the page's with `fullPage`. The part outside the
   screenshot is left out. A clip of the viewport needs no flag: e2e cuts it
@@ -625,7 +624,8 @@ await screen.tapAt({ x: '50%', y: '50%' });
 | `UNSUPPORTED_CAPABILITY` | The engine does not list `tap` in its pointer actions. |
 
 <Note>
-`tapAt` is not scoped: on a locator it still taps a viewport point.
+Only `screen` has `tapAt` and `doubleTapAt`. A locator and a frame don't:
+call [`tap({ position })`](#tap) on a locator for a point inside its node.
 </Note>
 
 #### `screen.doubleTapAt`
@@ -785,12 +785,12 @@ inside the page, call it on the list: [`scrollTo`](#scrollto).
 - On the web, it resolves at once when the container is already at the edge
   or nothing scrolls. On a device it still sends one drag to confirm, which
   can trigger pull-to-refresh.
-- A frame's screen (`screen.frameLocator()`) refuses it. Call it on a
-  locator inside the frame.
+- A frame (`screen.frameLocator()`) doesn't have `scrollTo`, `swipe`, or
+  `scrollUntilVisible`. Call them on a locator inside the frame.
 
 | Throws | When |
 | --- | --- |
-| `INVALID_ARGUMENT` | An edge it does not know, an option other than `timeout`, or a frame's screen. |
+| `INVALID_ARGUMENT` | An edge it does not know, or an option other than `timeout`. |
 | `ACTION_FAILED` | The edge was not reached before the timeout: `scrollTo('bottom') did not reach the edge within 30000ms (the content was still moving after 24 drags when the budget ran out)`. The parentheses hold the engine's reason. |
 | `UNSUPPORTED_CAPABILITY` | The engine does not list `scrollTo` in its actions, as the desktop engine does not. |
 
@@ -803,8 +803,7 @@ inside the page, call it on the list: [`scrollTo`](#scrollto).
 | [`screen.pause`](#screen-pause) | `Promise<void>` |
 
 `tree` and `debug` read the whole screen once, without waiting, and work on
-every engine. They run as a step. A locator does not have them, and a frame
-throws `INVALID_ARGUMENT`.
+every engine. They run as a step. A locator and a frame don't have them.
 
 #### `screen.tree`
 
@@ -829,7 +828,7 @@ tree(options?: ActionOptions): Promise<string>;
 
 | Throws | When |
 | --- | --- |
-| `INVALID_ARGUMENT` | Called on a frame, or with an option it does not take. |
+| `INVALID_ARGUMENT` | Called with an option it does not take. |
 
 #### `screen.debug`
 
@@ -915,12 +914,12 @@ Next: e2e run --step next to resume the test, or e2e run --step stop to end the 
   `PAUSE_UNAVAILABLE` in `run()`, as in `e2e run`.
 - In `e2e run --watch`, only the current run is cancelled when `q` is pressed
   at a pause or `e2e run --step stop` is run.
-- A locator doesn't have it.
+- A locator and a frame don't have it.
 
 | Throws | When |
 | --- | --- |
 | `PAUSE_UNAVAILABLE` | `CI` is set. Remove the call before you commit, or run the test with `e2e run` in a terminal. A call where a pause isn't allowed fails with its error below instead. |
-| `INVALID_ARGUMENT` | It is called on a locator or a frame, in an [`afterEach`](/reference/test#aftereach) hook, a fixture teardown, or unawaited code that runs after the body returned. Call it on `screen`, between steps in fixture setup, a `beforeEach` hook, or the test body. |
+| `INVALID_ARGUMENT` | It is called in an [`afterEach`](/reference/test#aftereach) hook, a fixture teardown, or unawaited code that runs after the body returned. Call it on `screen`, between steps in fixture setup, a `beforeEach` hook, or the test body. |
 | `ACTION_FAILED` | It is called inside an agent step, such as an [`onAction`](/reference/agent#agent-act) hook or a [custom executor](/executors). The step fails with the pause's message, and the test isn't paused. In a [project tool](/tools) on the built-in agent, the refusal goes back to the model as a failed tool result and the step continues. Call it between steps instead. |
 | `ASSERTION_FAILED` | It is called inside an [`expect.poll`](/reference/expect#polling-a-value) read. The read is retried until the poll times out. Call it outside the read. |
 | `STEP_NOT_AWAITED` | The test body returns while a `screen.pause()` it did not await is still waiting. The test fails at the pause's line. Put `await` in front of the call. |
@@ -933,8 +932,6 @@ Next: e2e run --step next to resume the test, or e2e run --step stop to end the 
 | [`screen.keyboard.type`](#screen-keyboard-type) | `Promise<void>` |
 | [`screen.keyboard.press`](#screen-keyboard-press) | `Promise<void>` |
 | [`screen.keyboard.dismiss`](#screen-keyboard-dismiss) | `Promise<void>` |
-
-Available from `e2e` 0.27.0.
 
 `screen.keyboard` sends keys to this screen, to whatever holds focus on it.
 `type` and `press` work on every engine with a keyboard, and each call is a recorded step. Prefer
@@ -1244,7 +1241,7 @@ value attribute, which the form submits), or `index` (zero-based).
 | Throws | When |
 | --- | --- |
 | `INVALID_ARGUMENT` | More than one option per call: an array, or an object with more than one of those keys. Also a negative or fractional `index`. Thrown before the engine acts. |
-| `ACTION_FAILED` | On web, the select still lacks a matching option at timeout. The error names the missing label, value, or index. Available from `@e2e-dev/web` 0.18.0. Earlier versions said the select didn't become actionable. |
+| `ACTION_FAILED` | On web, the select still lacks a matching option at timeout. The error names the missing label, value, or index. |
 
 #### `focus`
 
@@ -1434,8 +1431,6 @@ const href = await screen.getByRole('link', 'Docs').getAttribute('href');
 The name matches in any letter case, as an HTML attribute name does in a
 page: `getAttribute('tabIndex')` reads `tabindex`. A name the document keeps
 in mixed case, such as an SVG `viewBox`, has to be written that way.
-Available from `e2e` 0.27.0; earlier releases returned `null` for an HTML
-attribute unless the name was in lower case.
 
 On a device, a node carries up to five attributes:
 
@@ -1827,6 +1822,16 @@ export type ScrollEdge = 'top' | 'bottom' | 'left' | 'right';
 
 export type Momentum = 'none' | 'slow' | 'fast';
 
+export interface ScreenQueries {
+  getByRole(role: Role | RoleAlias, options?: RoleOptions): Locator;
+  getByRole(role: Role | RoleAlias, name: TextMatch, options?: Omit<RoleOptions, 'name'>): Locator;
+  getByLabel(text: TextMatch, options?: TextMatchOptions): Locator;
+  getByPlaceholder(text: TextMatch, options?: TextMatchOptions): Locator;
+  getByText(text: TextMatch, options?: TextMatchOptions): Locator;
+  getByDisplayValue(value: TextMatch, options?: TextMatchOptions): Locator;
+  getByTestId(id: TextMatch, options?: { visible?: boolean }): Locator;
+}
+
 export type ScreenScope = Omit<Screen, 'navigate' | 'back' | 'screenshot' | 'startRecording' | 'stopRecording'>;
 
 export interface RecordingOptions {
@@ -1853,15 +1858,15 @@ export interface ScreenshotClip {
   height: number;
 }
 
-export interface AppScreenshotOptions {
+export interface ScreenScreenshotOptions {
   fullPage?: boolean;
   clip?: ScreenshotClip;
 }
 
 ```
 
-A frame scope is a `ScreenScope`: the queries and input of a screen without
-its lifecycle.
+`Screen` and `Locator` extend `ScreenQueries`. A frame scope is the queries
+alone: tap, scroll, and read through a locator made in it.
 
 ## Related
 
