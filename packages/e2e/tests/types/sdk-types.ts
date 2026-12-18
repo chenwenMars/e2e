@@ -1136,6 +1136,19 @@ void screen.scrollTo({ x: 0, y: 500 });
 void screen.scrollTo('bottomRight');
 declare const scrollToAction: Extract<import('../../src/engine/index.ts').LocatorAction, { kind: 'scrollTo' }>;
 void (scrollToAction.edge satisfies import('../../src/index.ts').ScrollEdge);
+declare const locatorAction: import('../../src/engine/index.ts').LocatorAction;
+if (locatorAction.kind === 'tap' || locatorAction.kind === 'doubleTap' || locatorAction.kind === 'multiTap') {
+  void (locatorAction.pointer satisfies 'mouse' | undefined);
+}
+// @ts-expect-error pointer only accepts 'mouse' or omitted.
+({ kind: 'tap', pointer: 'touch' }) satisfies import('../../src/engine/index.ts').LocatorAction;
+({ kind: 'doubleTap', pointer: 'mouse' }) satisfies import('../../src/engine/index.ts').LocatorAction;
+({ kind: 'multiTap', count: 3, pointer: 'mouse' }) satisfies import('../../src/engine/index.ts').LocatorAction;
+// @ts-expect-error secondaryTap has no mouse-or-touch pointer choice.
+({ kind: 'secondaryTap', pointer: 'mouse' }) satisfies import('../../src/engine/index.ts').LocatorAction;
+({ kind: 'tap', pointer: 'mouse' }) satisfies import('../../src/engine/index.ts').PointerAction;
+// @ts-expect-error PointerAction doubleTap has no mouse-or-touch pointer choice.
+({ kind: 'doubleTap', pointer: 'mouse' }) satisfies import('../../src/engine/index.ts').PointerAction;
 // @ts-expect-error a point has both coordinates.
 void screen.tapAt({ x: 1 });
 // @ts-expect-error a path swipe names both ends.
@@ -3116,21 +3129,34 @@ void (expect.soft(await readBody()).toMatchSchema(userSchema) satisfies { id: nu
 void (expect(JSON.parse('{}')).toMatchSchema(userSchema) satisfies { id: number });
 void (expect.soft(JSON.parse('{}')).toMatchSchema(userSchema) satisfies { id: number } | undefined);
 
-// request: each call returns the WebResponse waitForResponse and route.fetch() return.
+// The request fixture returns a Fetch Response. Browser responses keep their own readers.
 test('request', async ({ request }) => {
   void (request satisfies APIRequest);
   const created = await request.post('/api/orders', { json: { sku: 'A1' }, headers: { authorization: 'Bearer t' } });
-  void (created satisfies WebResponse);
+  void (created satisfies Response);
   void (created.status satisfies number);
-  void (created.ok satisfies boolean | undefined);
-  void (created.statusText satisfies string | undefined);
-  // A response built by hand before `ok` and `statusText` is still one, for `toBeOK` too.
-  const byHand: WebResponse = { url: 'https://api.test/', status: 200, headers: {}, body: async () => Buffer.from(''), json: async <T>() => ({}) as T, text: async () => '' };
+  void (created.ok satisfies boolean);
+  void (created.statusText satisfies string);
+  void (created.headers.getSetCookie() satisfies string[]);
+  void (created.headers.get('content-type') satisfies string | null);
+  void (created.body satisfies ReadableStream<Uint8Array> | null);
+  void (created.bodyUsed satisfies boolean);
+  void (created.redirected satisfies boolean);
+  void (created.type satisfies string);
+  void (created.clone() satisfies Response);
+  void ((await created.clone().arrayBuffer()) satisfies ArrayBuffer);
+  void ((await created.clone().bytes()) satisfies Uint8Array);
+  void ((await created.clone().blob()) satisfies Blob);
+  void ((await created.clone().formData()) satisfies FormData);
+  // @ts-expect-error a Fetch body is a stream, not a repeatable method
+  await created.body();
+  // @ts-expect-error native JSON reads take no type parameter
+  await created.json<{ id: number }>();
+  const byHand: WebResponse = { url: 'https://api.test/', status: 200, ok: true, statusText: 'OK', headers: {}, body: async () => Buffer.from(''), json: async <T>() => ({}) as T, text: async () => '' };
   expect(byHand).toBeOK();
-  void ((await created.body()) satisfies Buffer);
-  // @ts-expect-error json() is unknown unless the caller names a type
-  void (await created.json()).id;
-  void ((await created.json<{ id: number }>()).id satisfies number);
+  void (byHand.ok satisfies boolean);
+  void (byHand.statusText satisfies string);
+  void ((await byHand.body()) satisfies Buffer);
   void (expect(await created.json()).toMatchSchema(userSchema) satisfies { id: number });
   expect(created.status).toBe(201);
   await request.fetch('/api/orders', { method: 'PUT', body: 'raw' });
@@ -3178,7 +3204,7 @@ test('request', async ({ request }) => {
   // @ts-expect-error a signal is an AbortSignal, not its controller
   await request.get('/api/orders', { signal: new AbortController() });
   // toBeOK takes a response, on every expect form, and not a union that may hold something else.
-  const maybe = created as WebResponse | undefined;
+  const maybe = created as Response | undefined;
   // @ts-expect-error a response or undefined is not a response
   expect(maybe).toBeOK();
   // @ts-expect-error a response or undefined is not a response, negated too
@@ -3231,6 +3257,10 @@ void run({
   onEvent: (event) => { event satisfies RunEvent; },
 } satisfies RunOptions);
 void run({ config: 'e2e.config.ts' });
+const selection = { include: ['tests/a.e2e.ts'] } as const;
+void run({ selection } satisfies RunOptions);
+// @ts-expect-error selection names files in an array
+void run({ selection: { include: 'tests/a.e2e.ts' } });
 void run({ sinceLastRun: true } satisfies RunOptions);
 // @ts-expect-error sinceLastRun is a boolean
 void run({ sinceLastRun: 'origin/main' });
@@ -3304,6 +3334,8 @@ void list({
   output: 'out', env: {}, targets: ['web'], changedSince: 'origin/main',
 } satisfies ListOptions);
 void list({ config: { targets } });
+void list({ selection } satisfies ListOptions);
+void list({ selection: 'selection.json' } satisfies ListOptions);
 void list({ sinceLastRun: true } satisfies ListOptions);
 void isE2EError(new ConfigurationError('NO_TESTS', 'none'));
 // @ts-expect-error grep is an array of RegExp, not strings

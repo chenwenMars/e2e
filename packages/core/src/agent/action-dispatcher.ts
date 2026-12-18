@@ -972,12 +972,11 @@ export class ActionDispatcher {
     // types is the recording's own data and stays: an app that kept the last
     // run's value shows it on the first screen, and no model chose it.
     if (!this.accounting.replayingTrace && (action.name === 'type' || action.name === 'typeText')) {
+      // `typeText` names no node. Its value may be a one-time code if this step saw such a field.
+      const focusedPurpose = this.feed.oneTimeCodeShown ? 'one-time-code' : undefined;
       const derived = derivedReason(action.value, this.options.instruction, this.options.params, {
         ...this.feed.evidence(),
-        // `typeText` names no field: in a step whose screens listed a one-time-code field, its value may be that code.
-        ...(action.name === 'type'
-          ? { inputPurpose: action.node.inputPurpose }
-          : this.feed.oneTimeCodeShown ? { inputPurpose: 'one-time-code' as const } : {}),
+        inputPurpose: action.name === 'type' ? action.node.inputPurpose : focusedPurpose,
       });
       const index = trace.recordedCount;
       if (derived === undefined) trace.record(action);
@@ -1089,8 +1088,11 @@ export class ActionDispatcher {
    */
   private armAfter(action: RecordableAction | { readonly name: 'tool' }): void {
     if (action.name === 'scrollUntil' && !this.verbs.has('scrollTo')) return;
-    const changeWaitMs = changeWaitAfter(action, { replaying: this.options.trace()?.replaying === true });
-    if (changeWaitMs !== undefined) this.feed.armChange(changeWaitMs);
+    const replaying = this.options.trace()?.replaying === true;
+    const changeWaitMs = changeWaitAfter(action, { replaying });
+    if (changeWaitMs !== undefined) {
+      this.feed.armChange(changeWaitMs, replaying && action.name === 'switchTab' ? action.tab + 1 : undefined);
+    }
   }
 
   /**
