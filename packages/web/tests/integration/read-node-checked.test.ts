@@ -1,9 +1,3 @@
-/**
- * The real reader takes a native control's checked and selected state from
- * the control, and aria-* only where there is none, and reads a checkbox's or
- * radio's value apart from its checked state.
- */
-
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { SemanticNode } from '@e2e-dev/core/engine';
@@ -23,7 +17,6 @@ afterAll(async () => {
   await browser.close();
 });
 
-/** One observation of the page through the same capture the engine uses, keyed by test id. */
 async function captureByTestId(): Promise<Map<string | undefined, SemanticNode>> {
   let nextId = 1;
   const published = new Published();
@@ -50,6 +43,7 @@ describe('checked and selected', () => {
       <select aria-label="Plan">
         <option data-testid="visible" selected value="internal-token">Visible</option>
         <option data-testid="disabled" disabled>Disabled</option>
+        <option data-testid="labelled" label="Compact layout">Compact</option>
         <option data-testid="hidden" hidden>Hidden</option>
         <option data-testid="display" style="display:none">No display</option>
         <option data-testid="visibility" style="visibility:hidden">No visibility</option>
@@ -63,10 +57,12 @@ describe('checked and selected', () => {
     expect(nodes.get('visible')?.value).toBeUndefined();
     expect(nodes.get('visible')?.states?.hidden).toBeUndefined();
     expect(nodes.get('disabled')).toMatchObject({ name: 'Disabled', states: { disabled: true } });
+    expect(nodes.get('labelled')).toMatchObject({ role: 'option', name: 'Compact layout' });
+    expect(await page.getByRole('option', { name: 'Compact layout', exact: true }).getAttribute('data-testid')).toBe('labelled');
     expect(nodes.has('restored')).toBe(true);
     expect(nodes.has('visibility')).toBe(true);
     for (const id of ['hidden', 'display', 'aria', 'group']) expect(nodes.has(id)).toBe(false);
-    expect(await page.getByRole('option').allTextContents()).toEqual(['Visible', 'Disabled', 'No visibility', 'Restored']);
+    expect(await page.getByRole('option').allTextContents()).toEqual(['Visible', 'Disabled', 'Compact', 'No visibility', 'Restored']);
   });
 
   it('lists a checkbox or radio its own label draws over no box as shown, with its checked state', async () => {
@@ -244,8 +240,28 @@ describe('a checkable control\'s value', () => {
     for (const [index, testId] of testIds.entries()) {
       expect(await page.getByTestId(testId).inputValue(), testId).toBe(values[index]);
     }
-    // The tree drops the token, as it drops an option's value; the checked state says what matters.
     const nodes = await captureByTestId();
     expect(testIds.map((testId) => nodes.get(testId)?.value)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+  });
+});
+
+describe('a control adopted from another frame', () => {
+  it('reads its value and checked or selected state, though it keeps that frame\'s prototypes', async () => {
+    await page.setContent(`
+      <iframe></iframe><form></form>
+      <script>
+        const source = document.querySelector('iframe').contentDocument;
+        source.body.innerHTML = '<input data-testid="driver" value="Sam"><input type="checkbox" data-testid="agree" checked>'
+          + '<select data-testid="plan"><option>Solo</option><option data-testid="team" selected>Team</option></select>';
+        document.querySelector('form').append(...source.body.children);
+      </script>
+    `);
+    expect(await page.getByTestId('driver').evaluate((el) => el instanceof HTMLInputElement)).toBe(false);
+    const options = { testIdAttribute: 'data-testid', secureFieldSelector: SECURE_FIELD_SELECTOR, mode: { kind: 'node' as const } };
+    const read = (testId: string) => page.getByTestId(testId).evaluate(readSemanticsFunction<typeof options.mode>, options);
+    expect((await read('driver')).value).toBe('Sam');
+    expect((await read('agree')).states.checked).toBe(true);
+    expect((await read('plan')).value).toBe('Team');
+    expect((await read('team')).states.selected).toBe(true);
   });
 });

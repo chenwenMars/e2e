@@ -1,10 +1,8 @@
-/** Focused typing validates the actual control inside open and recorded closed shadow roots. */
 import { existsSync } from 'node:fs';
 import { webkit } from 'playwright-core';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { testPage, type TestPage, call, openHandle, startWorker, type OpenedHandle, type AnySurface, type AnyWorker } from '../helpers/harness.ts';
 
-/** Chromium, and WebKit when its build is installed: the run may lack it, as CI does. */
 const ENGINES = [
   { name: 'Chromium', options: {}, installed: true },
   { name: 'WebKit', options: { browser: 'webkit' }, installed: existsSync(webkit.executablePath()) },
@@ -114,4 +112,39 @@ describe.each(ENGINES)('an iframe editor in $name', ({ options, installed }) => 
     await expect(handle.keyboard.type({ text: 'lost', replace: false }, operation())).rejects.toMatchObject({ code: 'NOT_ACTIONABLE' });
     expect(await shown.evaluate(() => document.querySelector('iframe')!.contentDocument!.body.textContent)).toBe('');
   });
+});
+
+it('types into a focused listbox or dropdown, which picks the option the text starts', async () => {
+  await page.evaluate(() => {
+    document.body.innerHTML = '<select size="3"><option>Design</option><option>Engineering</option><option>Support</option></select><select><option>Design</option><option>Support</option></select>';
+  });
+  for (const index of [0, 1]) {
+    await page.evaluate((at) => document.querySelectorAll('select')[at]!.focus(), index);
+    await surface.keyboard.type({ text: 'su', replace: false }, operation());
+  }
+  expect(await page.evaluate(() => [...document.querySelectorAll('select')].map((select) => select.value))).toEqual(['Support', 'Support']);
+});
+
+it('types into a field the app replaced between reading focus and checking the focused field', async () => {
+  await page.evaluate(() => {
+    document.body.innerHTML = '<input>';
+    const first = document.querySelector('input')!;
+    let rendered = false;
+    Object.defineProperty(first, 'tagName', {
+      get() {
+        if (!rendered) {
+          rendered = true;
+          queueMicrotask(() => {
+            const next = document.createElement('input');
+            first.replaceWith(next);
+            next.focus();
+          });
+        }
+        return 'INPUT';
+      },
+    });
+    first.focus();
+  });
+  await surface.keyboard.type({ text: '12', replace: false }, operation());
+  expect(await page.evaluate(() => document.querySelector('input')!.value)).toBe('12');
 });
