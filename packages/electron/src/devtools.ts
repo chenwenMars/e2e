@@ -25,7 +25,7 @@ export interface PageReadOptions {
 }
 
 export interface PageNodes {
-  readonly nodes: (RawObservedNode & { readonly ariaRead?: { readonly role: string | null; readonly name: string | null; readonly level: number | null } })[];
+  readonly nodes: RawObservedNode[];
   readonly ids: string[];
   readonly truncated: boolean;
 }
@@ -154,11 +154,18 @@ export function followOtherRenderers(
   touchFailed: (cause: unknown, scope: 'window' | 'frame') => void,
   isPage = true,
 ): void {
+  parent.on('Target.targetInfoChanged', ({ targetInfo }) => {
+    if (targetInfo.type === 'iframe') page.navigatedInChildFrame();
+  });
   parent.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
     if (targetInfo.type !== 'iframe') return;
     const frame = browser.session(sessionId);
-    frame.on('Page.frameNavigated', () => page.navigatedInChildFrame());
-    frame.on('Page.navigatedWithinDocument', () => page.navigatedInChildFrame());
+    frame.on('Page.frameNavigated', ({ frame: navigated }) => {
+      if (navigated.id !== targetInfo.targetId) page.navigatedInChildFrame();
+    });
+    frame.on('Page.navigatedWithinDocument', ({ frameId }) => {
+      if (frameId !== targetInfo.targetId) page.navigatedInChildFrame();
+    });
     followOtherRenderers(page, frame, browser, touchscreen, touchFailed, false);
     frame.send('Page.enable').catch(() => undefined);
     if (touchscreen) {

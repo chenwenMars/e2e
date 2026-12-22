@@ -117,6 +117,10 @@ const PERMISSION_TYPES: Readonly<Record<string, Protocol.Browser.PermissionType>
   'screen-wake-lock': 'wakeLockScreen',
 };
 
+const NEWER_PERMISSION_TYPES: Readonly<Record<string, readonly Protocol.Browser.PermissionType[]>> = {
+  'local-network-access': ['localNetwork', 'loopbackNetwork'],
+};
+
 export interface ChromiumTab {
   page: CdpPage;
   readonly opener: ChromiumTab | undefined;
@@ -294,6 +298,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
   readonly requestTrackers: RequestTrackerHub;
   private readonly requestFeed: CdpRequestFeed;
   readonly testIdAttribute: string;
+  get baseUrl(): string { return this.worker.app.base.href; }
   readonly emit: (event: EngineEvent) => void;
   readonly settings: WebSettings;
   private readonly attemptId: string;
@@ -352,7 +357,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
     this.viewport = this.settings.viewport;
     this.traced = options.traced === true;
     this.networkTrace = new CdpNetworkTrace({ traced: this.traced });
-    this.basicAuth = options.basicAuth;
+    this.basicAuth = worker.app.basicAuth;
     const onEvent = options.onEvent;
     this.emit = (event) => {
       try {
@@ -533,7 +538,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
   }
 
   private async grant(binding: Binding): Promise<void> {
-    const permissions = this.worker.app.declared['permissions'];
+    const { permissions } = this.worker.app;
     const granted = grantedPermissions('chromium', permissions);
     if (granted.length === 0) return;
     const { root } = binding.browser.connection;
@@ -541,7 +546,14 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
     await grantPermissions({
       grantPermissions: async (names) => {
         const types = [...new Set(names.map((name) => PERMISSION_TYPES[name]).filter((type) => type !== undefined))];
-        await root.send('Browser.grantPermissions', { permissions: types, ...context });
+        const newer = names.flatMap((name) => NEWER_PERMISSION_TYPES[name] ?? []);
+        try {
+          await root.send('Browser.grantPermissions', { permissions: [...types, ...newer], ...context });
+        } catch (error) {
+          const unknown = /Unknown permission type: ([A-Za-z]+)/.exec(error instanceof Error ? error.message : '')?.[1];
+          if (!newer.some((type) => type === unknown)) throw error;
+          await root.send('Browser.grantPermissions', { permissions: types, ...context });
+        }
       },
       clearPermissions: async () => {
         await root.send('Browser.resetPermissions', context);
@@ -576,6 +588,8 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
       }, this.pageLogs, { ownNavigation: () => false, testPage: () => undefined });
       const override = userAgentOverride(this.settings.userAgent, this.settings.locale);
       if (override !== undefined) void session.send('Emulation.setUserAgentOverride', override).catch(() => undefined);
+      const { timezoneId } = this.settings;
+      if (timezoneId !== undefined) void session.send('Emulation.setTimezoneOverride', { timezoneId }).catch(() => undefined);
       void binding.network.attachServiceWorker(session).catch(() => releaseTarget(connection, sessionId));
       return;
     }
@@ -677,6 +691,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
       ...(settings.locale === undefined ? {} : { locale: settings.locale }),
       ...(settings.timezoneId === undefined ? {} : { timezoneId: settings.timezoneId }),
       ...(settings.touchscreen ? { touchscreen: true } : {}),
+      remote: this.worker.remote,
       onDialog: (dialog) => void this.dialogs.dispatch(dialog),
       routes: binding.network,
       onSession: (session, info) => this.sessionStarted(binding, targetId, session, info, options.popupUrl),
@@ -1156,10 +1171,32 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
     this.tabs.dropAll();
     this.shown = undefined;
     await this.video.pageClosing();
+    if (!binding.browser.isConnected()) return;
     const closed = await Promise.allSettled(Array.from(binding.pages.values(), (page) => page.close()));
     const failure = closed.find((result) => result.status === 'rejected');
     if (failure) throw failure.reason;
     this.check(token);
+  }
+
+  private async reopenLocalContext(signal: AbortSignal): Promise<void> {
+    const previous = this.current();
+    if (this.worker.remote || previous.browser.isConnected()) return;
+    await this.routeOps.run(async () => {
+      await this.closeAllTabs();
+      await this.release(previous);
+      await previous.browser.close();
+      const browser = await this.worker.acquireBrowser(signal, this.dedicated);
+      const binding = await this.openContext(browser, undefined, signal);
+      try {
+        await this.replayRoutes(binding.network);
+        signal.throwIfAborted();
+      } catch (cause) {
+        await this.release(binding).catch(() => undefined);
+        throw cause;
+      }
+      this.accept(binding);
+      this.firstPage = true;
+    }, signal);
   }
 
   dispose(options: EngineDisposeOptions): Promise<void> {
@@ -1387,7 +1424,10 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
     await this.acted(operation, this.guard(
       operation,
       'navigation',
-      (current) => this.navigating(current, (page, checkRouteAbort) => page.navigate(resolved, { waitUntil, settleScripts, timeoutMs: current.timeoutMs, signal: current.signal, checkRouteAbort, appUnreachable: true }), { openPage: true, settleScripts }),
+      async (current) => {
+        if (current.screenId === undefined || current.screenId === FIRST_SCREEN) await this.reopenLocalContext(current.signal);
+        await this.navigating(current, (page, checkRouteAbort) => page.navigate(resolved, { waitUntil, settleScripts, timeoutMs: current.timeoutMs, signal: current.signal, checkRouteAbort, appUnreachable: true }), { openPage: true, settleScripts });
+      },
       translateCdpError,
       'full',
     ));
@@ -1507,7 +1547,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
         if (first !== this.shownTab()) await this.guard(current, 'tab', (focus) => this.showTab(first, focus.signal));
         return;
       }
-      const url = this.worker.app.base?.href ?? urlResolver(this.worker.app)('');
+      const url = this.baseUrl;
       if (options?.restart) await this.guard(current, 'close', () => this.closeAllTabs(), translateCdpError, 'mutation');
       else if (first?.needsNavigation) await this.guard(current, 'tab', () => this.closeTab(first));
       await this.navigateTab({ url }, { ...current, screenId: FIRST_SCREEN, timeoutMs: deadline.remaining() });
@@ -1596,7 +1636,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
 
   measureViewportIntersection(ref: NodeRef, operation: EngineCall): Promise<ViewportIntersection> {
     return this.guard(operation, 'measure viewport intersection', (current) =>
-      this.readingTab(current, (tab) => measureCdpViewportIntersection(tab.page, ref, tab.refs, current)));
+      this.readingTab(current, (tab) => measureCdpViewportIntersection(tab.page, ref, tab.refs, current)), translateCdpError, 'full');
   }
 
   locate(expression: LocatorExpression, operation: EngineCall): Promise<readonly SemanticNode[]> {
@@ -1606,7 +1646,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
       });
       tab.check();
       return located.nodes;
-    }), translateReadError);
+    }), translateReadError, 'full');
   }
 
   private readingTab<T>(operation: EngineCall, read: (tab: ChromiumTabTarget) => Promise<T>): Promise<T> {
@@ -1625,7 +1665,7 @@ export class ChromiumSurface implements EngineSessionHandle<WebExtension> {
       if ((action.kind === 'swipe' || action.kind === 'scrollTo') && ref.id === 'root') tab.requireObservation();
       try {
         await performOnNode(tab.page, tab.refs, ref, action, current, {
-          remote: this.worker.settings.connect !== undefined || this.worker.settings.provider !== undefined,
+          remote: this.worker.remote,
           touchscreen: this.worker.settings.touchscreen,
         });
       } catch (cause) {

@@ -2,6 +2,7 @@ import type { ClockCall } from '../../clock.ts';
 
 interface Controller {
   now(): number;
+  running(): boolean;
   countTimers(): number;
   install(ms: number): void;
   fastForward(ms: number): Promise<void>;
@@ -16,7 +17,7 @@ interface Controller {
 interface Timer {
   readonly id: number;
   due: number;
-  readonly interval: number | undefined;
+  readonly interval: { readonly delay: number; origin: number; count: number } | undefined;
   readonly fire: () => void;
 }
 
@@ -28,6 +29,7 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
   }
 
   const NativeDate = Date;
+  const nativeDateNow = NativeDate.now;
   const nativePerfNow = performance.now.bind(performance);
   const realNow = (): number => Math.ceil(nativePerfNow());
   const builtins = {
@@ -68,9 +70,25 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
     for (const timer of timers.values()) if (first === undefined || timer.due < first.due) first = timer;
     return first;
   };
-  const fire = (timer: Timer): void => {
-    if (timer.interval === undefined) timers.delete(timer.id);
-    else timer.due = ticks + timer.interval;
+  const fire = (timer: Timer, jumped = false): void => {
+    const interval = timer.interval;
+    if (interval === undefined) {
+      timers.delete(timer.id);
+    } else {
+      if (jumped || ticks > timer.due) {
+        interval.origin = ticks;
+        interval.count = 0;
+      }
+      interval.count += 1;
+      const due = interval.origin + interval.count * interval.delay;
+      if (due > ticks) {
+        timer.due = due;
+      } else {
+        timer.due = ticks + 1;
+        interval.origin = timer.due;
+        interval.count = 0;
+      }
+    }
     timer.fire();
   };
   const arm = (): void => {
@@ -104,8 +122,10 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
     const id = nextId++;
     let ms = Number.isFinite(delay) ? Math.max(0, delay) : 0;
     if (ms > 2_147_483_647) ms = 1;
-    const due = elapsed() + Math.max(ms, advancing || draining ? 1 : 0);
-    timers.set(id, { id, due, interval: recurring ? Math.max(1, ms) : undefined, fire: callback });
+    const start = elapsed();
+    const due = start + (ms || (advancing || draining ? 1 : 0));
+    const interval = recurring ? { delay: ms || 1, origin: ms === 0 ? due : start, count: ms === 0 ? 0 : 1 } : undefined;
+    timers.set(id, { id, due, interval, fire: callback });
     arm();
     return id;
   };
@@ -134,7 +154,7 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
         if (timer === undefined || timer.due > end) break;
         ticks = Math.max(ticks, timer.due);
         try {
-          fire(timer);
+          fire(timer, jump);
         } catch (cause) {
           if (failures.length === 0) failures.push(cause);
         }
@@ -149,13 +169,21 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
     if (failures.length !== 0) throw failures[0];
   };
 
+  const shiftTimers = (ms: number): void => {
+    for (const timer of timers.values()) {
+      timer.due += ms;
+      if (timer.interval !== undefined) timer.interval.origin += ms;
+    }
+  };
+
   const controller: Controller = {
     now,
+    running: () => !paused,
     countTimers: () => timers.size,
     install(ms) {
       if (timeOrigin === undefined) {
         pin();
-        for (const timer of timers.values()) timer.due -= ticks;
+        shiftTimers(-ticks);
         ticks = 0;
         fixed = undefined;
         origin = ms;
@@ -173,7 +201,6 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
       const current = now();
       if (ms < current) throw new Error("the time is before the clock's current time");
       paused = true;
-      fixed = undefined;
       origin = current - Math.floor(ticks);
       timeOrigin ??= current;
       return advance(ms - current, true);
@@ -195,7 +222,7 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
     },
     shift(ms) {
       ticks += ms;
-      for (const timer of timers.values()) timer.due += ms;
+      shiftTimers(ms);
       arm();
     },
   };
@@ -203,10 +230,13 @@ export function clockControl(call?: ClockCall): void | Promise<void> {
   window.Date = new Proxy(NativeDate, {
     apply: () => new NativeDate(now()).toString(),
     construct: (target, args, constructor): object => Reflect.construct(target, args.length === 0 ? [now()] : args, constructor) as Date,
-    get: (target, key, receiver): unknown => key === 'now' ? now : Reflect.get(target, key, receiver),
+    get: (target, key, receiver): unknown => {
+      const value: unknown = Reflect.get(target, key, receiver);
+      return key === 'now' && value === nativeDateNow ? now : value;
+    },
   });
   Object.defineProperties(performance, {
-    now: { value: elapsed, configurable: true },
+    now: { value: elapsed, writable: true, configurable: true },
     timeOrigin: { get: () => timeOrigin ?? 0, configurable: true },
   });
   if (typeof Event === 'function') {
