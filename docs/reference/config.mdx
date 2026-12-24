@@ -498,8 +498,9 @@ ignoreSnapshots: process.platform !== 'linux', // default: false
   screen or a stored screenshot. `.not` passes too.
 - It writes nothing, with `--update-snapshots` too.
 - `--ignore-snapshots` turns it on for one run. No flag turns it off.
-- The replay cache counts it as a pass: an `agent.act` recording it follows
-  is kept as checked.
+- The replay cache counts it as a pass: when a later step fails in the same
+  attempt, an `agent.act` recording made before the skipped comparison is
+  still saved.
 - [`--since-last-run`](/reference/cli#since-last-run) keeps the passes of a
   run with it on apart, so the next run without it runs those tests.
 
@@ -519,7 +520,8 @@ targets: [
 ],
 ```
 
-- `{ engine: web({ app: { url } }) }` is a complete target.
+- `{ engine: web({ app: { url } }) }` is a complete target. See
+  [`browser`](/reference/web#browser) for the browsers it can launch.
 - A test whose `platforms` leaves out the target's platform, or whose
   [`targets`](/reference/test#targets) leaves out its name, is skipped for
   it. A `test.setup` that a selected test depends on must be runnable there,
@@ -594,7 +596,7 @@ The engine driving the surface: `web(...)`, `mobile(...)`, or any
 [app under test](#the-app-under-test).
 
 ```ts
-engine: web({ browser: 'firefox', app: { url: 'http://localhost:3000' } }),
+engine: web({ locale: 'de-DE', app: { url: 'http://localhost:3000' } }),
 ```
 
 Each target uses the platform its engine declares.
@@ -905,16 +907,17 @@ target's engine can grant.
 - A `web()` target takes `'grant'` only and grants it to every page of the
   attempt, on any origin. Headless Chromium refuses a permission left out. See
   [Granting browser permissions](/web#granting-browser-permissions). `'all'`
-  grants each name in the table below for its browser.
+  grants every name listed for the launched or connected browser.
 
 | Browser | Names |
 | --- | --- |
 | `chromium` | `accelerometer`, `ambient-light-sensor`, `background-sync`, `camera`, `clipboard-read`, `clipboard-write`, `geolocation`, `gyroscope`, `local-fonts`, `local-network-access`, `magnetometer`, `microphone`, `midi`, `midi-sysex`, `notifications`, `payment-handler`, `screen-wake-lock`, `storage-access` |
-| `firefox` | `geolocation`, `local-network-access`, `notifications`, `persistent-storage`, `push`, `screen-wake-lock` |
-| `webkit` | `camera`, `clipboard-read`, `geolocation`, `microphone`, `notifications`, `screen-wake-lock` |
+| `firefox` | `camera`, `clipboard-read`, `clipboard-write`, `geolocation`, `microphone`, `notifications`, `persistent-storage` |
+| `webkit` | `camera`, `clipboard-read`, `clipboard-write`, `geolocation`, `microphone`, `notifications`, `screen-wake-lock` |
 
-A browser provider or `connect` takes the `chromium` names, Lightpanda
-included. On `chromium`, `local-network-access` also grants the
+With a browser provider or `connect`, individual names must be on the Chromium
+list, and `'all'` uses the list of the connected browser.
+`local-network-access` also grants the
 `local-network` and `loopback-network` permissions when the browser has them.
 
 #### A served app
@@ -956,8 +959,7 @@ engine: web({ app: { url: pathToFileURL('dist/index.html').href } }),
   that holds only the app, not in a project root beside `.env`. See
   [Navigation](/reference/security#navigation).
 - A file has no site and no origin. Observations read a frame only while the browser shows it
-  blank or `srcdoc`, which includes a blank frame the page wrote into
-  (Firefox shows that frame at the page's URL, so there it stays out); a
+  blank or `srcdoc`, which includes a blank frame the page wrote into; a
   frame that loads another file stays out, even when it moves there while
   the page is being read.
 - The agent works from the tree alone: it is sent no screenshot.
@@ -1209,8 +1211,8 @@ attempt that passed writes no file.
 trace: 'on',
 video: 'retain-on-failure',
 targets: [
-  { name: 'chromium', engine: web({ app: { url } }) },
-  { name: 'firefox', engine: web({ browser: 'firefox', app: { url } }), video: 'on-first-retry' },
+  { name: 'desktop', engine: web({ app: { url } }) },
+  { name: 'phone', engine: web({ app: { url }, viewport: { width: 390, height: 844 } }), video: 'on-first-retry' },
 ],
 ```
 
@@ -1312,7 +1314,7 @@ engine.
 
 | Recorder | Files under the attempt's artifact directory |
 | --- | --- |
-| Browser engine, Playwright screencast | `video/video.webm`, one segment per page the attempt showed, later ones as `video/video-part<n>.webm`. [`web({ screencast })`](/reference/web#options) sets the frame size and quality |
+| Browser engine | `video/video.webm`, one segment per page the attempt showed, later ones as `video/video-part<n>.webm`. [`web({ screencast })`](/reference/web#options) sets the frame size and quality |
 | Mobile engine, agent-device | `video/video.mp4` |
 | A provider's own recording ([`BrowserProvider.record`](/reference/web#recording-on-the-provider), [`DeviceProvider.record`](/mobile#hosted-devices)) | the file the provider wrote, as `video/<file>`: Kernel's is `video/replay.mp4`. Or a link to a recording the service keeps, recorded with `url` in place of `path`; the runner never downloads it |
 
@@ -2088,8 +2090,8 @@ export default defineConfig({
 ### cache
 
 Replay cache mode or options. In `read-write` mode the replay cache records an
-`agent.act()` only after a later verification passes, such as a locator
-assertion or `agent.assert()`.
+`agent.act()` whose [replay checks](/cache#replay-checks) passed, once the
+test passes.
 
 ```ts
 cache: { mode: 'read-write', dir: '.e2e/cache', strict: true },
@@ -2136,6 +2138,14 @@ cache: { store: createStore(cacheUrl) },
 - Each worker constructs its own.
 - Exempt from the CI demotion: it states its own trust through `writable`.
 - `--cache-dir` beside it is `INVALID_CONFIG`, and `E2E_CACHE_DIR` is ignored.
+- `read` returns `{ status: 'miss' }` for a key it doesn't hold, or
+  `{ status: 'hit', entry, bytes }`. `entry` wraps the trace that `write`
+  received as `{ schemaVersion: 'trace-2', createdAt, payload }`, where
+  `createdAt` is a UTC timestamp like `2026-01-01T00:00:00.000Z`. Return
+  `{ status: 'invalid', reason }` for an entry the store can't decode. e2e
+  validates each hit before replay. A step whose entry fails that check runs
+  live. Under `--strict-cache`, an `agent.act` step fails with `REPLAY_STALE`
+  instead.
 - `write` persists one trace and returns `{ bytes: number }`, or `undefined`
   when not written.
 - `delete` is optional and evicts one entry, best-effort. The runner calls it
@@ -2143,8 +2153,7 @@ cache: { store: createStore(cacheUrl) },
   the entry re-records on the next pass. A store without it stays stale until
   the next confirmed write.
 
-`CacheStore`, `CacheReadResult`, `TraceEntry`, and `ActionTrace` are exported
-from `e2e`.
+`CacheStore`, `CacheReadResult`, and `ReplayCheck` are exported from `e2e`.
 
 #### `dir`
 
@@ -2170,7 +2179,9 @@ cache: { strict: true }, // default: false
 - The run then never writes the cache.
 - With `mode: 'off'` it is `INVALID_CONFIG`. `--no-cache` still overrides a
   config that sets it.
-- `agent.assert`, `agent.waitFor`, and `agent.extract` still call their model.
+- `agent.assert` reuses a [matching recording](/cache#assertion-checks) and
+  calls its judge on a miss. `agent.waitFor` and `agent.extract` always call
+  their model.
 - It applies where the cache does: `e2e explore` and `e2e mcp` sessions
   (except [`open_session {test}`](/reference/mcp#running-a-test)) don't use
   the cache, so they still run `agent.act` live.
@@ -2182,8 +2193,15 @@ See [Fail on a stale recording](/cache#fail-on-a-stale-recording).
 #### Commit the replay cache
 
 `e2e init` adds `.e2e/cache/` to `.gitignore`, so committing entries is
-opt-in. Remove that line to share replays with CI and teammates. CI stays
-`read-only` unless `cache: 'read-write'` is set. See
+opt-in. To share replays with CI and teammates, replace that line with these
+two, which keep locks, backups, and temporary files out of Git:
+
+```gitignore
+.e2e/cache/*
+!.e2e/cache/*.replay.yaml
+```
+
+CI stays `read-only` unless `cache: 'read-write'` is set. See
 [Caching](/cache#commit-the-replay-cache).
 
 </Fold>
