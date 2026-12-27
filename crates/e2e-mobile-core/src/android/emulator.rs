@@ -4,7 +4,7 @@ use super::adb::{Server, quiet, sdk_tool};
 use super::console::{Console, port_of};
 use super::describe;
 use crate::call::Call;
-use crate::driver::claims;
+use crate::driver::{LockedFile, claims};
 use crate::types::*;
 use std::fs::{File, TryLockError};
 use std::net::{Ipv4Addr, TcpListener};
@@ -85,27 +85,19 @@ pub fn boot(server: &Server, avd: &str, call: &Call) -> Outcome<DeviceInfo> {
     boot_on(server, avd, port, &[], call)
 }
 
-/// A held port lock. Explicit unlock on drop ensures a concurrently forked child does not keep the lock until it execs.
-struct PortLock(File);
-
-impl Drop for PortLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 /// A free port that no other boot on this machine gets while its lock is held. An emulator takes its port only a while
 /// after it started.
-fn reserve_port(claims: &Path, taken: &[u16]) -> Outcome<Option<(u16, PortLock)>> {
+fn reserve_port(claims: &Path, taken: &[u16]) -> Outcome<Option<(u16, LockedFile)>> {
     let is_free = |port: u16| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
     std::fs::create_dir_all(claims).map_err(|error| DriverFailure::engine(format!("could not create {}: {error}", claims.display())))?;
     for port in PORTS.step_by(2).filter(|port| !taken.contains(port)) {
-        let path = claims.join(format!("emulator-port-{port}.lock"));
+        // No claim of a device has a `~` in its name.
+        let path = claims.join(format!("~emulator-port-{port}.lock"));
         let failed = |error: std::io::Error| DriverFailure::engine(format!("could not claim the emulator port {port}: {}: {error}", path.display()));
         let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(failed)?;
         match file.try_lock() {
             // Looked at under the lock: a boot that ended since holds the port by now.
-            Ok(()) if is_free(port) && is_free(port + 1) => return Ok(Some((port, PortLock(file)))),
+            Ok(()) if is_free(port) && is_free(port + 1) => return Ok(Some((port, LockedFile(file)))),
             Ok(()) => {
                 let _ = file.unlock();
             }
@@ -133,6 +125,7 @@ fn boot_on(server: &Server, avd: &str, port: u16, options: &[&str], call: &Call)
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|error| {
+        let _ = std::fs::remove_file(&log);
         DriverFailure::engine(format!("{}: could not run {}: {error}", call.label(), emulator.to_string_lossy()))
             .with_hint("install the Android emulator, and set ANDROID_HOME to the SDK that has it")
     })?;
@@ -144,6 +137,19 @@ fn boot_on(server: &Server, avd: &str, port: u16, options: &[&str], call: &Call)
     }
     let _ = std::fs::remove_file(&log);
     booted
+}
+
+/// The AVD that the emulator of a serial runs, by its console, which answers long before Android does.
+pub fn avd_of(serial: &str, call: &Call) -> Option<String> {
+    Console::open(port_of(serial)?, call).and_then(|mut console| console.avd(call)).ok()
+}
+
+/// The AVDs that the emulator of a serial may run: any of them when its console does not tell, and none for a phone.
+pub fn sources_of(serial: &str, avds: &[Avd], call: &Call) -> Vec<String> {
+    if port_of(serial).is_none() {
+        return Vec::new();
+    }
+    avd_of(serial, call).map_or_else(|| avds.iter().map(|avd| avd.name.clone()).collect(), |avd| vec![avd])
 }
 
 /// A machine nobody watches has no screen to show a window on.

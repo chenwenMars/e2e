@@ -3,7 +3,6 @@ import path from 'node:path';
 import type { LaunchArguments } from '@e2e-dev/core';
 import { ConfigurationError, Deadline, EngineError, OperationQueue, TestError, waitDeadline } from '@e2e-dev/core/engine';
 import type { MobileAppDeclaration } from './app.ts';
-import { pinnedApp } from './bindings.ts';
 import { answered, appNotInstalled, cancelled, DriverCallError, isAppNotInstalled, isAppNotOpen, isUnreadableScreen, message, runCommand, translateError } from './errors.ts';
 import { launchArgumentList, launchArgumentsForOpen, type ResolvedLaunchArguments } from './launch-arguments.ts';
 import { assertAppId, linkLabel } from './links.ts';
@@ -83,7 +82,7 @@ export class SurfaceApps {
   }
 
   get pinnedApp(): string | undefined {
-    return pinnedApp(this.declared, this.installedApp);
+    return this.declared.bundleId ?? this.installedApp;
   }
 
   get isLaunching(): boolean {
@@ -194,13 +193,19 @@ export class SurfaceApps {
     const declared = app === this.pinnedApp ? this.declared : {};
     const launchArguments = launchArgumentsForOpen(this.platform, options.launchArguments) ?? (running === 'yes' ? undefined : declared.launchArguments);
     const permissions = options.permissions ?? (running === 'no' ? declared.permissions : undefined);
-    if (permissions !== undefined) await this.presetPermissions(app, permissions, operation);
-    await this.link.timed('launch', this.launchApp(app, relaunch, launchArguments, operation));
+    const preset = permissions !== undefined && await this.presetPermissions(app, permissions, operation);
+    await this.link.timed('launch', this.launchApp(app, relaunch, launchArguments, operation)).catch((cause: unknown) => {
+      if (!preset || this.platform !== 'android' || !(cause instanceof EngineError)) throw cause;
+      throw new EngineError(cause.code, `${cause.message}\nAndroid permission presets ran before launch and may have changed app permissions.`, {
+        retryable: cause.retryable,
+        cause: cause.cause ?? cause,
+      });
+    });
   }
 
   private async launchApp(app: string, relaunch: boolean, launchArguments: ResolvedLaunchArguments | undefined, operation: Operation): Promise<void> {
     const bundleId = await this.bundleIdOf(app, operation, 'open');
-    const params: AppOpenParams = { bundleId, relaunch, arguments: [...(launchArgumentList(this.platform, launchArguments) ?? [])], environment: {} };
+    const params: AppOpenParams = { bundleId, relaunch, arguments: [...launchArgumentList(this.platform, launchArguments)], environment: {} };
     const opened = await this.appCommand(`open ${app}`, (driver, call) => driver.openApp(params, call), operation).catch((error: unknown) => {
       throw appNotInstalled(error, app, this.link.where);
     });
@@ -240,15 +245,16 @@ export class SurfaceApps {
     });
   }
 
-  private async presetPermissions(app: string, permissions: LaunchPermissions, operation: Operation): Promise<void> {
+  private async presetPermissions(app: string, permissions: LaunchPermissions, operation: Operation): Promise<boolean> {
     if (permissions === 'all') {
       await this.permission('all', 'grant', app, operation);
-      return;
+      return true;
     }
     const entries = Object.entries(permissions).filter(
       (entry): entry is [DevicePermission, PermissionState] => entry[1] !== undefined,
     );
     for (const [permission, state] of entries) await this.permission(permission, state, app, operation);
+    return entries.length > 0;
   }
 
   async setPermission(permission: DevicePermission, state: PermissionState, operation: Operation): Promise<void> {

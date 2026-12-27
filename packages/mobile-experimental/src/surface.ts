@@ -20,10 +20,10 @@ import {
   type ViewportSize,
 } from '@e2e-dev/core/engine';
 import type { MobileAppDeclaration } from './app.ts';
-import { deviceLabel, isApksimId, type MobileResource, type SlotBinding } from './bindings.ts';
+import { isApksimId, type MobileResource, type SlotBinding } from './bindings.ts';
 import { closeDevice, OPEN_DEVICE_MS, openDevice, type DeviceAccess } from './connection.ts';
 import type { OpenMobileDriver } from './driver.ts';
-import { cancelled, densityUnknown, isAppNotOpen, isUnreadableScreen, message, runCommand } from './errors.ts';
+import { cancelled, isAppNotOpen, isUnreadableScreen, message, runCommand } from './errors.ts';
 import { keyboardShownIn } from './keyboard.ts';
 import { requireLocale } from './locale.ts';
 import { resolveExpression } from './locate.ts';
@@ -32,7 +32,7 @@ import type { MobileOptions } from './options.ts';
 import { bindNode, readScreen, type Capture, type NodeBinding, type Screen, wasOn } from './screen.ts';
 import { createLocalStorageBackend, type StateCommandRunner } from './state/index.ts';
 import { isValidAppId, MobileStateLifecycle, receiptDirectory, type StorageBackend } from './state/lifecycle.ts';
-import { invalidState, measuresInDp, screenLocation, shownViewport, sleep, unsupported, type InputBudget, type Operation } from './support.ts';
+import { invalidState, screenLocation, shownViewport, sleep, unsupported, type InputBudget, type Operation } from './support.ts';
 import { SurfaceActions } from './surface-actions.ts';
 import { SurfaceApps, type InstalledApp } from './surface-apps.ts';
 import { DriverLink, tellHarness, type Run } from './surface-link.ts';
@@ -110,7 +110,7 @@ export class NativeMobileSurface {
     const { options, link } = this;
     const read = (operation: Operation, input: InputBudget): Promise<Screen> => this.readScreen(operation, input);
     this.rest = new ScreenRest(options.platform, settings, link, read);
-    const host = { options, settings, link, rest: this.rest, readScreen: read };
+    const host = { options, settings, link, rest: this.rest, readScreen: read, checkKeyboard: (operation: Operation, input: InputBudget) => this.checkKeyboard(operation, input) };
     this.apps = new SurfaceApps({
       options,
       link,
@@ -178,9 +178,8 @@ export class NativeMobileSurface {
     this.apps.projectRoot = projectRoot;
     this.apps.declared = app;
     this.device = binding;
-    const label = deviceLabel(binding);
-    this.link.where = `session ${session}${label === undefined ? '' : ` on ${label}`}`;
-    const driver = await openDevice(this.access, binding, { signal, timeoutMs: OPEN_DEVICE_MS });
+    this.link.where = `session ${session} on ${binding.device}`;
+    const driver = await openDevice(this.access, binding.deviceId, { signal, timeoutMs: OPEN_DEVICE_MS });
     this.link.driver = driver;
     const { id, name } = driver.session.device;
     this.stateLifecycle.attach(this.storageBackend(driver), {
@@ -211,7 +210,9 @@ export class NativeMobileSurface {
     const { signal } = options;
     await this.link.settleInflight(signal);
     await this.restoreLocale(signal);
-    if (this.videos.active && !(await this.videos.settle({ signal, timeoutMs: RESTORE_MS }))) await this.reopen(signal);
+    if (this.link.driver === undefined || (this.videos.active && !(await this.videos.settle({ signal, timeoutMs: RESTORE_MS })))) {
+      await this.reopen(signal);
+    }
     await this.stateLifecycle.drainAndScrub(options);
     this.handle = {
       traced: options.traced === true,
@@ -224,9 +225,11 @@ export class NativeMobileSurface {
   }
 
   private async reopen(signal: AbortSignal): Promise<void> {
-    await closeDevice(this.requireDriver()).catch(() => undefined);
-    this.link.driver = await openDevice(this.access, this.device ?? {}, { signal, timeoutMs: OPEN_DEVICE_MS });
+    const { driver } = this.link;
+    if (driver !== undefined) await closeDevice(driver).catch(() => undefined);
+    this.link.driver = undefined;
     this.videos.forget();
+    this.link.driver = await openDevice(this.access, this.boundDevice.deviceId, { signal, timeoutMs: OPEN_DEVICE_MS });
     this.screenReplaced();
   }
 
@@ -289,7 +292,7 @@ export class NativeMobileSurface {
   }
 
   info(): Readonly<Record<string, string>> {
-    const device = this.bound?.deviceName ?? deviceLabel(this.device);
+    const device = this.bound?.deviceName ?? this.device?.device;
     return { platform: this.options.platform, ...(device === undefined ? {} : { device }) };
   }
 
@@ -333,7 +336,8 @@ export class NativeMobileSurface {
     this.forgetNodes();
     this.apps.forgetDevice();
     this.localeToRestore = undefined;
-    await untilAborted(Promise.all([videos?.discard(), driver === undefined ? undefined : closeDevice(driver).catch(() => undefined)]), whole);
+    const closed = driver === undefined ? undefined : closeDevice(driver).catch(() => undefined).then(() => this.videos.forget());
+    await untilAborted(Promise.all([videos?.discard(), closed]), whole);
     if (failures.length > 0) throw failures[0];
   }
 
@@ -381,7 +385,6 @@ export class NativeMobileSurface {
     const { action } = rest;
     const raw = await this.link.timed('snapshot', runCommand('snapshot', () => budget.read((call) => this.requireDriver().snapshot({ interactiveOnly }, call)), signal, this.link.where));
     sameHandle();
-    if (measuresInDp(this.options) && raw.unit === 'px') throw densityUnknown('snapshot');
     if (!(raw.viewport.width > 0) || !(raw.viewport.height > 0)) {
       throw new EngineError('ENGINE_FAILURE', 'the device reported no screen size, so nothing on it can be placed', { retryable: false });
     }
@@ -400,6 +403,12 @@ export class NativeMobileSurface {
     return this.project(await this.snapshot(operation.signal, interactiveOnly, input));
   }
 
+  private async checkKeyboard(operation: Operation, input: InputBudget): Promise<Screen> {
+    const screen = this.project(await this.snapshot(operation.signal, false, input), true);
+    this.rest.forgetUnchanged();
+    return screen;
+  }
+
   private project(capture: Capture, keyboardCheck = false): Screen {
     const screen = readScreen(capture, () => {
       this.idCounter += 1;
@@ -415,7 +424,7 @@ export class NativeMobileSurface {
 
   private describeScreen(screen: Screen): EngineSnapshot {
     const viewport = shownViewport(screen.viewport, this.options.platform);
-    const location = screenLocation(this.apps.location(screen.capture.raw), screenTitle({ ...screen, viewport }, this.options.platform));
+    const location = screenLocation(this.apps.location(screen.capture.raw), screenTitle(screen));
     return {
       root: screenRoot(screen.roots, viewport),
       viewport,
@@ -529,9 +538,7 @@ export class NativeMobileSurface {
         if (input.remainingMs() <= backoffMs + captureMs) break;
         await sleep(backoffMs, operation.signal);
       }
-      const capture = await this.snapshot(operation.signal, false, input);
-      this.project(capture, true);
-      this.rest.forgetUnchanged();
+      const { capture } = await this.checkKeyboard(operation, input);
       captureMs = capture.durationMs;
       const shown = keyboardShownIn(capture.raw);
       if (shown !== undefined) return shown;

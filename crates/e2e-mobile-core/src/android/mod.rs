@@ -27,10 +27,10 @@ use agent::Agent;
 pub(crate) use apksim::Apksim;
 use control::StandIn;
 use input::{Screen, keycode};
-use protocol::{Arguments, Hello, Operation, Reader};
+use protocol::{Arguments, Hello, Operation, Reader, Tree};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tree::Geometry;
+use tree::{Gap, Geometry};
 use video::{Recording, Touches};
 
 /// The part of a longer wait that the server on the device waits in one go, so a cancelled call leaves it free again soon.
@@ -41,6 +41,10 @@ const DESCRIBE: Duration = Duration::from_secs(5);
 
 /// Enough to put a device back as it was after a call that has no time left.
 const CLEANUP: Duration = Duration::from_secs(5);
+
+/// How long a screen that changes under a read may stay incomplete, and the wait before it is read again.
+const TEARS: Duration = Duration::from_millis(500);
+const FRAME: Duration = Duration::from_millis(16);
 
 const JPEG_QUALITY: u8 = 80;
 
@@ -116,8 +120,8 @@ fn describe(server: &Server, listed: &Listed, call: &Call) -> DeviceInfo {
 
 fn describe_all(server: &Server, listed: &[Listed], call: &Call) -> Vec<DeviceInfo> {
     std::thread::scope(|scope| {
-        let asked: Vec<_> = listed.iter().map(|device| (device, scope.spawn(|| describe(server, device, call)))).collect();
-        asked.into_iter().filter_map(|(_, answer)| answer.join().ok()).collect()
+        let asked: Vec<_> = listed.iter().map(|device| scope.spawn(|| describe(server, device, call))).collect();
+        asked.into_iter().filter_map(|answer| answer.join().ok()).collect()
     })
 }
 
@@ -158,12 +162,18 @@ impl MobileBackend for Android {
             DriverFailure::invalid_argument(format!("{}: {device_id} is neither a connected device nor a virtual device of this machine", call.label()))
                 .with_hint("name a serial from `adb devices` or a virtual device from `emulator -list-avds`")
         })?;
-        let running =
-            describe_all(&server, &listed, call).into_iter().find(|device| device.kind != DeviceKind::Device && device.name == avd.name.replace('_', " "));
-        match running {
-            Some(device) => emulator::wait_until_booted(&server, &device.id, None, call),
+        let described = describe_all(&server, &listed, call);
+        let running = described.into_iter().find(|device| device.kind != DeviceKind::Device && device.name == avd.name.replace('_', " "));
+        // While one starts, only its console knows its name. Android runs no second one.
+        let starting = || listed.iter().find(|device| emulator::avd_of(&device.serial, call).as_ref() == Some(&avd.name)).map(|device| device.serial.clone());
+        match running.map(|device| device.id).or_else(starting) {
+            Some(serial) => emulator::wait_until_booted(&server, &serial, None, call),
             None => emulator::boot(&server, &avd.name, call),
         }
+    }
+
+    fn booted_from(&self, device_id: &str, call: &Call) -> Vec<String> {
+        if Server::new(None, None).is_local() { emulator::sources_of(device_id, &emulator::avds(), call) } else { Vec::new() }
     }
 
     fn open(&self, config: &DeviceSessionConfig, claim: &Claim, call: &Call) -> Outcome<OpenedSession> {
@@ -208,6 +218,23 @@ struct AndroidSession {
 }
 
 impl AndroidSession {
+    /// The tree without the gaps of a screen that changed under the read: a view that went away while its parent still counted
+    /// it, or a window that is on its way in or out. An app whose views always count wrong shows the same gaps again.
+    fn steady_tree(&mut self, params: &SnapshotParams, call: &Call) -> Outcome<Tree> {
+        let started = Instant::now();
+        let mut gaps = Vec::new();
+        loop {
+            let tree = self.agent.tree(params.max_depth, params.max_children, true, call)?;
+            let now = tree::gaps(&tree);
+            let is_the_apps_own = now == gaps && !now.iter().any(|gap| matches!(gap, Gap::Window(_)));
+            if now.is_empty() || is_the_apps_own || started.elapsed() >= TEARS {
+                return Ok(tree);
+            }
+            gaps = now;
+            call.wait(FRAME)?;
+        }
+    }
+
     fn open(server: &Server, config: &DeviceSessionConfig, call: &Call) -> Outcome<Self> {
         let device = server.device(&config.device_id, call)?;
         let (agent, hello) = Agent::start(device.clone(), call)?;
@@ -252,27 +279,6 @@ impl AndroidSession {
         self.info.kind == DeviceKind::Tv
     }
 
-    fn wait_still(&mut self, params: &SettleParams, call: &Call) -> Outcome<SettleResult> {
-        let started = Instant::now();
-        let limit = Duration::from_millis(params.timeout_ms.into());
-        let (mut frames, mut first) = (0, true);
-        loop {
-            let left = limit.saturating_sub(started.elapsed()).min(call.remaining());
-            let idle = self.changed_at.elapsed().as_millis().min(i32::MAX as u128) as u32;
-            let arguments = Arguments::default().count(params.quiet_ms).count(left.min(SETTLE_SLICE).as_millis() as u32).count(idle);
-            // Only the first slice starts to look anew.
-            let arguments = arguments.flag(first);
-            first = false;
-            let answer = self.agent.request(Operation::Settle, &arguments, call)?;
-            let step = Reader::new(&answer).settled()?;
-            frames += step.frames;
-            if step.settled || started.elapsed() >= limit {
-                return Ok(SettleResult { settled: step.settled, waited_ms: started.elapsed().as_secs_f64() * 1000.0, frames });
-            }
-            call.check()?;
-        }
-    }
-
     fn capture(&mut self, params: &ScreenshotParams, call: &Call) -> Outcome<ScreenshotResult> {
         let scale = self.current_geometry(call)?.scale();
         let quality = params.quality.unwrap_or(JPEG_QUALITY).clamp(1, 100);
@@ -298,7 +304,7 @@ impl AndroidSession {
 impl Drop for AndroidSession {
     /// The server on the device ends by itself when its connection closes.
     fn drop(&mut self) {
-        self.release(&Call::new("closeSession", CLEANUP, crate::CancelToken::default()));
+        self.release(&Call::new("closeSession", CLEANUP, crate::call::CancelToken::default()));
     }
 }
 
@@ -340,7 +346,7 @@ impl MobileSession for AndroidSession {
 
     fn snapshot(&mut self, params: &SnapshotParams, call: &Call) -> Outcome<RawSnapshot> {
         let started = Instant::now();
-        let tree = self.agent.tree(params.max_depth, params.max_children, true, call)?;
+        let tree = self.steady_tree(params, call)?;
         self.measure(tree.display);
         // An empty snapshot would say that nothing is on the screen.
         if let Some(why) = tree::unanswered(&tree) {

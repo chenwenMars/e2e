@@ -462,18 +462,53 @@ pub struct NodeTarget {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub rect: Rect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<NodeTargetParent>,
+    /// A password field that a text is for. One that shows what is in it is another field.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub secure: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(optional_fields))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeTargetParent {
+    pub role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl NodeTarget {
-    /// The node that is this element in a newer snapshot: the same role, identifier, and label, and the nearest one when
-    /// several match, as the rows of a list do.
+    pub fn is_like(&self, node: &RawNode) -> bool {
+        node.role == self.role && node.identifier == self.identifier && node.label == self.label && (node.secure || !self.secure)
+    }
+
+    /// The node that is this element in a newer snapshot: the same role, identifier, and label, a password field if it was
+    /// one, and the nearest one when several match, as the rows of a list do.
     pub fn find<'a>(&self, nodes: &'a [RawNode]) -> Option<&'a RawNode> {
         let from = self.rect.center();
         let distance = |node: &RawNode| (node.rect.center().x - from.x).hypot(node.rect.center().y - from.y);
+        let nearest = |a: &&RawNode, b: &&RawNode| distance(a).total_cmp(&distance(b));
+        let matches = |node: &&RawNode| self.is_like(node);
+        let Some(parent) = &self.parent else {
+            return nodes.iter().filter(matches).min_by(nearest);
+        };
+        let mut scopes = Vec::new();
         nodes
             .iter()
-            .filter(|node| node.role == self.role && node.identifier == self.identifier && node.label == self.label)
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .filter(|node| {
+                while scopes.pop_if(|(depth, _)| *depth >= node.depth).is_some() {}
+                let scoped = scopes.last().is_some_and(|(_, matched)| *matched);
+                if node.role == parent.role {
+                    scopes.push((node.depth, node.identifier == parent.identifier && node.label == parent.label));
+                }
+                scoped && !node.invisible && !node.rect.is_empty()
+            })
+            .filter(matches)
+            .min_by(nearest)
     }
 }
 
@@ -836,6 +871,8 @@ pub enum DriverErrorCode {
     ElementNotActionable,
     /// The device, or its backend, has no way to do this.
     UnsupportedCapability,
+    /// Another session or run has the device.
+    DeviceBusy,
     EngineFailure,
     Timeout,
     Cancelled,

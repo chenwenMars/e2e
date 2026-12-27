@@ -23,15 +23,6 @@ describe('reference lifetime and cancellation', () => {
     await expect(h.handle.perform!(observation.ref, { kind: 'tap' }, operation())).resolves.toBeUndefined();
   });
 
-  it('reads the observation location off the same snapshot as the tree', async () => {
-    const h = harness();
-    await openHandle(h);
-    const before = h.fake.of('snapshot').length;
-    const snapshot = await h.handle.observe!({}, operation());
-    expect(snapshot.location).toBe('app / General');
-    expect(h.fake.of('snapshot')).toHaveLength(before + 1);
-  });
-
   it('never dispatches a command or action when its signal is already aborted', async () => {
     const h = harness();
     await openHandle(h);
@@ -174,18 +165,23 @@ describe('video', () => {
     expect(stops(closed)).toBe(1);
   });
 
-  it('opens the device again before the next handle when no stop could end a start that may have begun', async () => {
+  it('removes the old video if reopening fails and can retry on the next handle', async () => {
     const h = harness();
     failingFirstStart(h, true, false);
     await openHandle(h);
     await expect(h.handle.artifacts!.startVideo!(operation())).rejects.toMatchObject({ code: 'ACTION_MAY_HAVE_COMMITTED' });
+    const directory = path.dirname(requested(h));
     await expect(h.handle.artifacts!.stopVideo!(operation())).rejects.toThrow('no video is recording');
     await expect(h.handle.artifacts!.startVideo!(operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
     await h.handle.dispose(cleanup());
     expect(stops(h)).toBe(2);
+    h.fake.respond('openSession', () => { throw new Refusal('ENGINE_FAILURE', 'the device could not reopen'); });
     const before = h.fake.calls.length;
-    await h.open();
+    await expect(h.open()).rejects.toThrow('the device could not reopen');
     expect(h.fake.methods(before).slice(-2)).toEqual(['close', 'openSession']);
+    expect(existsSync(directory)).toBe(false);
+    h.fake.respond('openSession', () => undefined);
+    await h.open();
     expect(h.fake.lastArgs('openSession')).toEqual({ platform: 'ios', deviceId: IPHONE_ID });
     await expect(h.handle.artifacts!.startVideo!(operation())).resolves.toBeUndefined();
   });
@@ -206,15 +202,6 @@ describe('video', () => {
     await openHandle(h);
     await h.handle.artifacts!.startVideo!(operation());
     expect(h.fake.lastArgs('startVideo')).toEqual({ path: recordingFile, showTouches: true });
-  });
-
-  it('stops a recording the test left running when the handle closes', async () => {
-    const h = harness();
-    recorder(h);
-    await openHandle(h);
-    await h.handle.artifacts!.startVideo!(operation());
-    await h.handle.dispose(cleanup());
-    expect(videoCalls(h)).toEqual(['startVideo', 'stopVideo']);
   });
 
   it('shares a pending recording stop with another caller and the handle\'s close after cancellation', async () => {
@@ -274,6 +261,26 @@ describe('video', () => {
     await h.handle.dispose(cleanup());
     expect(stops(h)).toBe(2);
     expect(existsSync(path.dirname(requested(h)))).toBe(false);
+  });
+
+  it('keeps the destination for the next handle when the recorder times out during close', async () => {
+    const h = harness({ platform: 'android' });
+    h.fake.respond('stopVideo', () => {
+      if (stops(h) < 3) throw new Refusal('TIMEOUT', 'the recorder is still finishing');
+      return finish(h);
+    });
+    await openHandle(h);
+    await h.handle.artifacts!.startVideo!(operation());
+    const directory = path.dirname(requested(h));
+    await expect(h.handle.artifacts!.stopVideo!(operation())).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
+    await h.handle.dispose(cleanup());
+    expect(existsSync(directory)).toBe(true);
+
+    await h.open();
+    expect(h.fake.methods()).not.toContain('close');
+    expect(existsSync(directory)).toBe(false);
+    await expect(h.handle.artifacts!.startVideo!(operation())).resolves.toBeUndefined();
+    await expect(h.handle.artifacts!.stopVideo!(operation())).resolves.toEqual([fileSegment]);
   });
 
   it('records again after a stop that lost the recording for good', async () => {
@@ -342,8 +349,21 @@ describe('video', () => {
     h.fake.respond('stopVideo', () => new Promise(() => undefined));
     await openHandle(h);
     await h.handle.artifacts!.startVideo!(operation());
+    const directory = path.dirname(requested(h));
     const before = h.fake.calls.length;
     await h.worker.dispose({ ...cleanup(), timeoutMs: 20 });
     expect(h.fake.methods(before)).toEqual(['stopVideo', 'close']);
+    expect(existsSync(directory)).toBe(false);
+  });
+
+  it('removes the video directory when stop times out and native close fails', async () => {
+    const h = harness();
+    h.fake.respond('stopVideo', () => { throw new Refusal('TIMEOUT', 'the recorder is still finishing'); });
+    h.fake.respond('close', () => { throw new Refusal('ENGINE_FAILURE', 'the keyboard could not be restored'); });
+    await openHandle(h);
+    await h.handle.artifacts!.startVideo!(operation());
+    const directory = path.dirname(requested(h));
+    await h.worker.dispose({ ...cleanup(), timeoutMs: 2_000 });
+    expect(existsSync(directory)).toBe(false);
   });
 });

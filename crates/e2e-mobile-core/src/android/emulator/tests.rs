@@ -21,6 +21,15 @@ fn virtual_devices_are_the_ini_files_of_the_avd_directory() {
     assert!(avds_in(&home).is_empty(), "a machine without a directory has none");
 }
 
+#[test]
+fn an_emulator_whose_console_does_not_answer_may_run_any_virtual_device() {
+    let avds = ["Pixel_9", "Tablet"].map(|name| Avd { name: name.into(), directory: None });
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let sources = |serial: &str| sources_of(serial, &avds, &Call::new("reserve", Duration::from_secs(5), crate::call::CancelToken::default()));
+    assert_eq!(sources(&format!("emulator-{port}")), ["Pixel_9", "Tablet"]);
+    assert!(sources("R5CT10ABCDE").is_empty(), "a phone runs none");
+}
+
 #[cfg(unix)]
 #[test]
 fn an_emulator_runs_on_after_its_boot_and_is_waited_for_when_it_ends() {
@@ -40,7 +49,7 @@ fn boots_under_way_at_once_never_share_a_port() {
     let reserve = || reserve_port(&claims, &[]).unwrap().unwrap();
     let held = std::thread::scope(|scope| [(); 2].map(|()| scope.spawn(reserve)).map(|boot| boot.join().unwrap()));
     // Another process has only the files in common, and any handle of its own finds them locked.
-    let is_locked = |port: u16| File::open(claims.join(format!("emulator-port-{port}.lock"))).unwrap().try_lock().is_err();
+    let is_locked = |port: u16| File::open(claims.join(format!("~emulator-port-{port}.lock"))).unwrap().try_lock().is_err();
     let ports = held.each_ref().map(|(port, _)| *port);
     assert_ne!(ports[0], ports[1]);
     assert_eq!(ports.map(is_locked), [true, true]);
@@ -57,6 +66,6 @@ fn an_emulator_that_never_got_its_port_leaves_the_one_that_did_alone() {
     // It ends well, as the launcher on Windows does.
     let mut child = Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(std::process::Stdio::null()).spawn().unwrap();
     child.wait().unwrap();
-    end(&mut child, "Pixel_9", port, &Call::new("boot", Duration::from_secs(5), crate::CancelToken::default()));
+    end(&mut child, "Pixel_9", port, &Call::new("boot", Duration::from_secs(5), crate::call::CancelToken::default()));
     assert_eq!(console.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing spoke to the other emulator");
 }

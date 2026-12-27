@@ -72,7 +72,8 @@ export interface MobileOptions<Platform extends MobilePlatform = MobilePlatform>
    * device under `<session>-<run id>-t<target hash>-<n>`, and a second context
    * beside it under that name with `-ctx-<id>` added. The name labels the
    * session in `context.metadata`, `context.unstable_raw`, and errors. One
-   * session at a time drives a device, over every process on the machine.
+   * session at a time drives a device, and a run holds its devices until it
+   * ends, over every process of this user on the machine.
    */
   readonly session?: string | undefined;
   /**
@@ -84,9 +85,9 @@ export interface MobileOptions<Platform extends MobilePlatform = MobilePlatform>
   /**
    * The unit of element boxes, the viewport, and points on Android. `dp`
    * (default) uses density-independent pixels, like points on iOS. `px`
-   * keeps the screen's physical pixels, for a device that reports no display
-   * density, or a suite written in physical pixels. Android only: iOS always uses points, and an iOS
-   * target that sets it fails with `INVALID_CONFIG`.
+   * keeps the screen's physical pixels, for a suite written in them. Android
+   * only: iOS always uses points, and an iOS target that sets it fails with
+   * `INVALID_CONFIG`.
    */
   readonly coordinates?: (Platform extends 'android' ? 'dp' | 'px' : never) | undefined;
   /**

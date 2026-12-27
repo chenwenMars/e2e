@@ -4,7 +4,6 @@ import XCTest
 /// Turns each request into XCTest calls. The client owns every decision, such as which node, which point, and when to
 /// wait, so nothing here outlives a request except the private paths found to be missing.
 final class Device {
-  static let protocolVersion = 2
   private static let springboard = "com.apple.springboard"
 
   /// The private paths this Xcode still has. A request falls back to public XCTest for the rest.
@@ -151,7 +150,7 @@ final class Device {
       // Every session starts with a ping, and Simulator.app may have plugged it in again since the last one.
       E2EPrivate.detachHardwareKeyboard()
     #endif
-    return Response(json: "{\"protocol\":\(Self.protocolVersion),\"scale\":\(UIScreen.main.scale)}")
+    return Response(json: "{\"scale\":\(UIScreen.main.scale)}")
   }
 
   // MARK: Input
@@ -293,9 +292,14 @@ final class Device {
       return try E2EPrivate.snapshot(front.processID(), maxDepth: limit, maxChildren: children > 0 ? children + 1 : 0)
     } else: { try front.snapshot() }
     var truncated = limit < deepest
+    var keyboardTruncated = false
 
     var rows = JSON()
     rows.text.reserveCapacity(64 << 10)
+    func noteCut(_ node: XCUIElementSnapshot, _ depth: Int) {
+      truncated = true
+      keyboardTruncated = keyboardTruncated || depth <= 2 || node.elementType == .window
+    }
     func visit(_ node: XCUIElementSnapshot, _ depth: Int) {
       if !rows.text.isEmpty { rows.text += "," }
       let own = E2EPrivate.flags(of: node), frame = node.frame
@@ -313,9 +317,9 @@ final class Device {
       }
       rows.text += "]"
       // Accessibility cuts the tree here without saying whether there was more.
-      if depth + 1 >= limit { return truncated = true }
+      if depth + 1 >= limit { return noteCut(node, depth) }
       for (position, child) in node.children.enumerated() {
-        if children > 0, position == children { return truncated = true }
+        if children > 0, position == children { return noteCut(node, depth) }
         visit(child, depth + 1)
       }
     }
@@ -325,7 +329,7 @@ final class Device {
     out.text = "{\"app\":"
     out.string(named ?? bundle(front))
     out.text += ",\"orientation\":\(fast.contains("touch") ? front.interfaceOrientation() : 0),\"scale\":\(UIScreen.main.scale)"
-    out.text += ",\"screen\":[\(UIScreen.main.bounds.width),\(UIScreen.main.bounds.height)],\"truncated\":\(truncated),\"nodes\":[\(rows.text)]}"
+    out.text += ",\"screen\":[\(UIScreen.main.bounds.width),\(UIScreen.main.bounds.height)],\"truncated\":\(truncated),\"keyboardTruncated\":\(keyboardTruncated),\"nodes\":[\(rows.text)]}"
     return Response(json: out.text)
   }
 }

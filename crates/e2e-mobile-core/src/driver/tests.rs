@@ -5,18 +5,28 @@ use std::time::Instant;
 const LONG: Duration = Duration::from_secs(60);
 
 const SIM: &str = "8A1B2C3D-0000-4000-8000-00000000000F";
+const AVD: &str = "Pixel_9";
+const EMULATOR: &str = "emulator-5554";
+/// An emulator whose console does not answer.
+const MUTE: &str = "emulator-5584";
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 /// What the fake devices saw, in order.
 #[derive(Clone, Default)]
-struct Journal(Arc<Mutex<Vec<String>>>);
+struct Journal {
+    entries: Arc<Mutex<Vec<String>>>,
+    /// Runs once, while a call asks what an emulator was booted from.
+    meanwhile: Arc<Mutex<Option<Hook>>>,
+}
 
 impl Journal {
     fn add(&self, entry: impl Into<String>) {
-        lock(&self.0).push(entry.into());
+        lock(&self.entries).push(entry.into());
     }
 
     fn read(&self) -> Vec<String> {
-        lock(&self.0).clone()
+        lock(&self.entries).clone()
     }
 }
 
@@ -32,7 +42,15 @@ fn device(id: &str, backend: DeviceBackend) -> DeviceInfo {
 }
 
 impl MobileBackend for Fake {
-    fn list_devices(&self, _: &Call) -> Outcome<DeviceList> {
+    fn list_devices(&self, call: &Call) -> Outcome<DeviceList> {
+        if self.devices == ["slow"] {
+            // Its caller leaves meanwhile.
+            call.token().cancel();
+            call.check()?;
+        }
+        if self.devices == ["late"] {
+            call.wait(LONG)?;
+        }
         if self.devices.is_empty() {
             return Err(DriverFailure::engine(format!("{} found no tools", backend_name(self.backend))));
         }
@@ -41,6 +59,18 @@ impl MobileBackend for Fake {
 
     fn boot(&self, device_id: &str, _: &Call) -> Outcome<DeviceInfo> {
         Ok(device(device_id, self.backend))
+    }
+
+    fn booted_from(&self, device_id: &str, _: &Call) -> Vec<String> {
+        let meanwhile = lock(&self.journal.meanwhile).take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        match device_id {
+            MUTE => vec![AVD.into(), "Tablet".into()],
+            _ if device_id.starts_with("emulator-") => vec![AVD.into()],
+            _ => Vec::new(),
+        }
     }
 
     fn open(&self, config: &DeviceSessionConfig, _: &Claim, call: &Call) -> Outcome<OpenedSession> {
@@ -106,7 +136,7 @@ fn rig() -> Rig {
         android: fake(DeviceBackend::Android, &[]),
         apksim: fake(DeviceBackend::Apksim, &["apksim:demo"]),
     };
-    Rig { manager: Arc::new(SessionManager::new(backends, claims.clone())), journal, claims }
+    Rig { manager: Arc::new(SessionManager { handoff: Duration::ZERO, ..SessionManager::new(backends, claims.clone()) }), journal, claims }
 }
 
 fn config(device_id: &str) -> DeviceSessionConfig {
@@ -120,6 +150,13 @@ impl Rig {
 
     fn open(&self, device_id: &str) -> Outcome<String> {
         self.manager.open_session(&config(device_id), &self.ticket(None)).map(|info| info.session_id)
+    }
+
+    /// A manager as another process has it, which shares only the directory of claims.
+    fn other_process(&self) -> SessionManager {
+        let fake = |backend, devices| Box::new(Fake { backend, devices, journal: Journal::default() });
+        let (ios_sim, android) = (fake(DeviceBackend::IosSim, vec![SIM]), fake(DeviceBackend::Android, vec![]));
+        SessionManager { handoff: Duration::ZERO, ..SessionManager::new(Backends { ios_sim, android, ..Backends::default() }, self.claims.clone()) }
     }
 
     /// Starts an operation that holds the session until its call ends or `Held::release`, and returns once it runs.
@@ -251,17 +288,130 @@ fn a_device_has_one_session_until_that_one_closes() {
     let rig = rig();
     let id = rig.open(SIM).unwrap();
     let refused = rig.open(SIM).expect_err("the device is taken");
-    assert_eq!((refused.code, refused.retryable), (DriverErrorCode::EngineFailure, true));
-    // Another process has a manager of its own, and shares only the directory of claims.
-    let elsewhere = SessionManager::new(
-        Backends { ios_sim: Box::new(Fake { backend: DeviceBackend::IosSim, devices: vec![SIM], journal: Journal::default() }), ..Backends::default() },
-        rig.claims.clone(),
-    );
+    assert_eq!((refused.code, refused.retryable), (DriverErrorCode::DeviceBusy, true));
+    let elsewhere = rig.other_process();
     let ticket = elsewhere.begin("openSession", None, None, LONG).unwrap();
     assert!(elsewhere.open_session(&config(SIM), &ticket).is_err());
     rig.manager.close_session(&id, &rig.ticket(Some(&id))).unwrap();
     assert_eq!(rig.journal.read(), ["close", "drop"]);
     assert!(elsewhere.open_session(&config(SIM), &ticket).is_ok());
+}
+
+#[test]
+fn a_reserved_device_stays_with_its_run_between_the_sessions_of_its_workers() {
+    let rig = rig();
+    let (run, worker, other) = (rig.other_process(), &rig.manager, rig.other_process());
+    let main = Owner::default();
+    let reserve =
+        |manager: &SessionManager, id: &str| manager.reserve_device(Platform::Ios, id, None, &owned(&rig, None, &main)).map_err(|failure| failure.code);
+    reserve(&run, SIM).unwrap();
+    for _ in 0..2 {
+        let session = rig.open(SIM).unwrap();
+        worker.close_session(&session, &rig.ticket(Some(&session))).unwrap();
+        assert_eq!(reserve(&other, &SIM.to_lowercase()), Err(DriverErrorCode::DeviceBusy), "no matter the case of the UDID");
+    }
+    // The run ends while a worker of it does not.
+    let orphan = rig.open(SIM).unwrap();
+    run.release_device(Platform::Ios, SIM, &main);
+    assert_eq!(reserve(&other, SIM), Err(DriverErrorCode::DeviceBusy));
+    worker.close_session(&orphan, &rig.ticket(Some(&orphan))).unwrap();
+    assert_eq!(reserve(&other, SIM), Ok(()));
+    other.retire(&main);
+    assert_eq!(reserve(&run, SIM), Err(DriverErrorCode::Cancelled), "a caller that ended reserves nothing");
+    assert_eq!(run.reserve_device(Platform::Ios, SIM, None, &rig.ticket(None)), Ok(()));
+}
+
+#[test]
+fn an_emulator_that_a_run_still_boots_is_no_other_runs_to_reserve() {
+    let rig = rig();
+    let (run, other) = (rig.other_process(), rig.other_process());
+    let (main, thread) = (Owner::default(), Owner::default());
+    let reserve = |manager: &SessionManager, id: &str, from, owner: &Owner| {
+        manager.reserve_device(Platform::Android, id, from, &owned(&rig, None, owner)).map_err(|failure| failure.code)
+    };
+    let busy = Err(DriverErrorCode::DeviceBusy);
+    reserve(&run, AVD, None, &main).unwrap();
+    assert_eq!(reserve(&other, EMULATOR, None, &main), busy);
+    // Nor another thread's of its own process, or a second pool's on its own thread.
+    assert_eq!(reserve(&run, EMULATOR, Some(AVD), &thread), busy);
+    assert_eq!(reserve(&run, EMULATOR, None, &main), busy);
+    run.release_device(Platform::Android, AVD, &thread);
+    assert_eq!(reserve(&other, AVD, None, &main), busy, "another owner cannot let go of it");
+    reserve(&run, EMULATOR, Some(AVD), &main).unwrap();
+    assert_eq!(reserve(&other, EMULATOR, None, &main), busy);
+    assert_eq!(reserve(&other, "emulator-5556", None, &main), Ok(()), "an AVD can run more than once");
+}
+
+#[test]
+fn an_emulator_that_does_not_tell_its_virtual_device_waits_for_every_boot_of_another_run() {
+    let rig = rig();
+    let (run, other) = (rig.other_process(), rig.other_process());
+    let main = Owner::default();
+    let reserve = |manager: &SessionManager, id: &str, from| {
+        manager.reserve_device(Platform::Android, id, from, &owned(&rig, None, &main)).map_err(|failure| failure.code)
+    };
+    reserve(&run, AVD, None).unwrap();
+    reserve(&other, "Tablet", None).unwrap();
+    assert_eq!(reserve(&rig.other_process(), MUTE, None), Err(DriverErrorCode::DeviceBusy));
+    reserve(&run, MUTE, Some(AVD)).expect("the run that booted it knows what it is");
+    run.release_device(Platform::Android, MUTE, &main);
+    other.release_device(Platform::Android, "Tablet", &main);
+    assert_eq!(reserve(&other, MUTE, None), Ok(()), "nothing boots any more");
+}
+
+#[test]
+fn a_hold_lost_during_a_reservation_stays_with_whoever_took_it() {
+    type Lose = fn(&SessionManager, &Owner);
+    let ways: [(Lose, DriverErrorCode); 2] = [
+        (|manager, main| manager.retire(main), DriverErrorCode::Cancelled),
+        (|manager, main| manager.release_device(Platform::Android, AVD, main), DriverErrorCode::DeviceBusy),
+    ];
+    for (lose, refusal) in ways {
+        let rig = rig();
+        let (main, thread) = (Owner::default(), Owner::default());
+        let reserve = |manager: &SessionManager, id: &str, from, owner: &Owner| manager.reserve_device(Platform::Android, id, from, &owned(&rig, None, owner));
+        reserve(&rig.manager, AVD, None, &main).unwrap();
+        let (manager, before, ticket) = (Arc::clone(&rig.manager), main.clone(), owned(&rig, None, &thread));
+        *lock(&rig.journal.meanwhile) = Some(Box::new(move || {
+            lose(&manager, &before);
+            manager.reserve_device(Platform::Android, AVD, None, &ticket).unwrap();
+        }));
+        assert_eq!(code(reserve(&rig.manager, EMULATOR, Some(AVD), &main)), refusal);
+        assert_eq!(code(reserve(&rig.other_process(), AVD, None, &thread)), DriverErrorCode::DeviceBusy, "its new owner lost it");
+        reserve(&rig.manager, EMULATOR, Some(AVD), &thread).unwrap();
+    }
+}
+
+#[test]
+fn a_reservation_that_was_cancelled_holds_nothing() {
+    let rig = rig();
+    let ticket = rig.ticket(None);
+    ticket.call().token().cancel();
+    assert_eq!(code(rig.manager.reserve_device(Platform::Ios, SIM, None, &ticket)), DriverErrorCode::Cancelled);
+    rig.other_process().reserve_device(Platform::Ios, SIM, None, &rig.ticket(None)).unwrap();
+}
+
+#[test]
+fn an_open_waits_for_the_session_before_it_to_let_go() {
+    let mut rig = rig();
+    let claim = rig.manager.claim(&config(SIM)).unwrap();
+    Arc::get_mut(&mut rig.manager).unwrap().handoff = LONG;
+    std::thread::scope(|scope| {
+        let (done, opened) = channel();
+        let rig = &rig;
+        scope.spawn(move || done.send(rig.open(SIM)));
+        assert!(opened.recv_timeout(Duration::from_millis(100)).is_err(), "it answered while the device was taken");
+        drop(claim);
+        assert!(opened.recv().unwrap().is_ok());
+    });
+}
+
+#[test]
+fn devices_whose_ids_differ_never_share_a_claim() {
+    let names = ["apksim:demo", "apksim:Demo", "apksim_demo", "10.0.0.5:5555", "10.0.0.5_5555"].map(|id| claim_name(id, Platform::Android, None));
+    // File names on a Mac and on Windows ignore case.
+    let distinct: std::collections::HashSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    assert_eq!(distinct.len(), names.len(), "{names:?}");
 }
 
 #[test]
@@ -329,8 +479,8 @@ fn a_crash_ends_the_session_and_is_never_sent_again() {
     assert_eq!(failure.message, "call: the driver crashed: index out of range");
     assert_eq!(rig.journal.read(), ["drop"]);
     assert_eq!(code(rig.manager.run(&id, &rig.ticket(Some(&id)), |_, _| Ok(()))), DriverErrorCode::EngineFailure);
+    assert!(rig.open(SIM).is_ok(), "the device is free before the crashed session is closed");
     rig.manager.close_session(&id, &rig.ticket(Some(&id))).unwrap();
-    assert!(rig.open(SIM).is_ok());
 }
 
 #[test]
@@ -376,8 +526,15 @@ fn a_session_belongs_to_the_owner_that_used_it_last() {
     let id = rig.manager.open_session(&config(SIM), &owned(&rig, None, &worker)).unwrap().session_id;
     rig.manager.run(&id, &owned(&rig, Some(&id), &main), |_, _| Ok(())).unwrap();
     rig.manager.retire(&worker);
-    // A call the worker began before it ended comes late, and takes nothing back.
-    rig.manager.run(&id, &owned(&rig, Some(&id), &worker), |_, _| Ok(())).unwrap();
+    // A call the worker began before it ended comes late. Nobody waits for it, so it sends nothing and takes nothing back.
+    let late = rig.manager.run(&id, &owned(&rig, Some(&id), &worker), |_, _| -> Outcome<()> { panic!("it reached the device") });
+    assert_eq!(code(late), DriverErrorCode::Cancelled);
+    // Nor does it wait for its turn, or close what is another's by now.
+    let held = rig.hold(&id);
+    let ticket = rig.manager.begin("tap", Some(&id), None, Duration::from_millis(30)).unwrap().owned_by(&worker);
+    assert_eq!(code(rig.manager.run(&id, &ticket, |_, _| Ok(()))), DriverErrorCode::Cancelled);
+    assert_eq!(code(rig.manager.close_session(&id, &owned(&rig, Some(&id), &worker))), DriverErrorCode::Cancelled);
+    held.release().unwrap();
     rig.manager.retire(&worker);
     assert_eq!(rig.journal.read(), Vec::<String>::new());
     rig.manager.retire(&main);
@@ -478,10 +635,18 @@ fn a_backend_that_cannot_list_hides_no_devices_of_another() {
     let android = rig.manager.list_devices(Platform::Android, &rig.ticket(None)).unwrap();
     assert_eq!((android.devices[0].id.as_str(), &android.warnings[..]), ("apksim:demo", &["android found no tools".to_owned()][..]));
     // Nothing listed by one is no answer for the other.
-    let fake = |backend| Box::new(Fake { backend, devices: Vec::new(), journal: Journal::default() });
-    let broken =
-        SessionManager::new(Backends { android: fake(DeviceBackend::Android), apksim: fake(DeviceBackend::Apksim), ..Backends::default() }, rig.claims.clone());
-    assert_eq!(code(broken.list_devices(Platform::Android, &rig.ticket(None))), DriverErrorCode::EngineFailure);
+    let listed = |android: &[&'static str], apksim: &[&'static str], timeout| {
+        let fake = |backend, devices: &[&'static str]| Box::new(Fake { backend, devices: devices.to_vec(), journal: Journal::default() });
+        let backends = Backends { android: fake(DeviceBackend::Android, android), apksim: fake(DeviceBackend::Apksim, apksim), ..Backends::default() };
+        let ticket = rig.manager.begin("listDevices", None, None, timeout).unwrap();
+        SessionManager::new(backends, rig.claims.clone()).list_devices(Platform::Android, &ticket)
+    };
+    assert_eq!(code(listed(&[], &[], LONG)), DriverErrorCode::EngineFailure);
+    assert_eq!(code(listed(&["phone"], &["slow"], LONG)), DriverErrorCode::Cancelled, "a cancel is no warning");
+    let short = Duration::from_millis(30);
+    let found = listed(&["phone"], &["late"], short).unwrap();
+    assert_eq!((found.devices.len(), &found.warnings[..]), (1, &["listDevices ran out of time".to_owned()][..]));
+    assert_eq!(code(listed(&["late"], &[], short)), DriverErrorCode::Timeout);
 }
 
 #[test]

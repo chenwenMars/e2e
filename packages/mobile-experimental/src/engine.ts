@@ -39,28 +39,28 @@ export function buildEngine<Platform extends MobilePlatform>(runtime: MobileRunt
     appIdentity: ({ projectRoot }) => app.bundleId === undefined ? portableAppPath(app.appPath, projectRoot) : app.bundleId,
     validateOverrides: (overrides) => { runtime.pool.launchDevice(overrides); },
     doctor: async (options) => mobileDoctor(runtime, {
-      app,
       projectRoot: options.projectRoot,
       signal: options.signal,
       log: (message) => options.onEvent({ type: 'notice', message }),
     }),
     provision: async (options) => {
-      const provisioned = await runtime.pool.prepareLocal({
-        runId: options.runId,
-        targetName: options.targetName,
+      const { pool } = runtime;
+      const held = await pool.prepare({
         slots: options.demand,
-        device: runtime.pool.launchDevice(options.overrides),
-        reservedDevices: runtime.pool.reservations(options.reservedResources),
-        env: process.env,
+        device: pool.launchDevice(options.overrides),
+        reservedDevices: pool.reservations(options.reservedResources),
         signal: options.signal,
         log: (message) => options.onEvent({ type: 'notice', message }),
       });
-      if (!provisioned.resources?.length) return provisioned;
+      if (held.length === 0) return {};
       const receiptDir = receiptDirectory();
       return {
-        ...provisioned,
-        resources: provisioned.resources.map((resource) => ({ ...resource, receiptDir })),
-        dispose: async () => pruneDirtySlotLedger(receiptDir),
+        resources: held.map(({ binding }, slot) => ({ binding, session: pool.sessionFor(options.runId, slot, options.targetName), receiptDir })),
+        reservedResources: [...pool.reservations(held.map(({ binding }) => binding.deviceId))],
+        dispose: async () => {
+          pruneDirtySlotLedger(receiptDir);
+          for (const { release } of held) release();
+        },
       };
     },
     start: (options) => startWorker(runtime, options),

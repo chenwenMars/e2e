@@ -252,7 +252,13 @@ normalizeStatusBar: boolean, };
  * The element an action was aimed at, as the snapshot that resolved it read it. With it, a backend finds the element
  * again and acts once it holds still, at the center it has by then; without it, the action goes to its point as given.
  */
-export type NodeTarget = { role: string, identifier?: string, label?: string, rect: Rect, };
+export type NodeTarget = { role: string, identifier?: string, label?: string, rect: Rect, parent?: NodeTargetParent,
+/**
+ * A password field that a text is for. One that shows what is in it is another field.
+ */
+secure?: boolean, };
+
+export type NodeTargetParent = { role: string, identifier?: string, label?: string, };
 
 export type TapParams = { point: Point, target?: NodeTarget, };
 
@@ -397,7 +403,7 @@ export type DoctorReport = {
  */
 ok: boolean, checks: Array<DoctorCheck>, };
 
-export type DriverErrorCode = "INVALID_CONFIG" | "INVALID_ARGUMENT" | "APP_NOT_OPEN" | "APP_NOT_INSTALLED" | "ELEMENT_NOT_FOUND" | "ELEMENT_NOT_ACTIONABLE" | "UNSUPPORTED_CAPABILITY" | "ENGINE_FAILURE" | "TIMEOUT" | "CANCELLED";
+export type DriverErrorCode = "INVALID_CONFIG" | "INVALID_ARGUMENT" | "APP_NOT_OPEN" | "APP_NOT_INSTALLED" | "ELEMENT_NOT_FOUND" | "ELEMENT_NOT_ACTIONABLE" | "UNSUPPORTED_CAPABILITY" | "DEVICE_BUSY" | "ENGINE_FAILURE" | "TIMEOUT" | "CANCELLED";
 
 export type DriverFailure = { code: DriverErrorCode, message: string,
 /**
