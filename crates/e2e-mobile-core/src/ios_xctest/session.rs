@@ -1,19 +1,22 @@
 //! One open device behind a runner: every decision about where to tap, when to wait, and what a gesture means is here,
 //! and the runner only carries it out.
 
+use super::build::scratch;
 use super::client::{Client, Effect, Link, Restart};
 use super::protocol::Reply;
 use super::tree::{self, Capture, SPRINGBOARD};
 use crate::call::Call;
 use crate::driver::MobileSession;
 use crate::frames::{Thumbnail, wait_until_still};
-use crate::ios_tree::{alert_button, subtree_ends};
-use crate::settle::{BOUNDS_GAP, BoundsTracker, Seen, wait_until_in_place};
+use crate::ios_tree::{NO_WAY_OUT, NO_WAY_OUT_HINT, alert_button, alert_button_by_place, cancel_button, put_behind, subtree_ends};
+use crate::settle::{BOUNDS_GAP, BoundsTracker, Hold, Seen, wait_until_in_place};
 use crate::types::*;
 use crate::typing::{Kept, incomplete, kept};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +52,9 @@ const MOST_SELECTIONS: usize = 3;
 const LAUNCH: Duration = Duration::from_secs(20);
 /// How long an app may take to answer accessibility.
 const ACCESSIBLE: Duration = Duration::from_secs(15);
+/// What a read of an app that does not answer accessibility yet fails with: an error of accessibility, or the runner's own
+/// words for a read that gave no tree and no error.
+const NOT_ACCESSIBLE: [&str; 2] = ["kAXError", "snapshot came back empty"];
 /// How long WebKit takes to place a page on the screen after it was first asked about.
 const WEB_PAGE: Duration = Duration::from_millis(150);
 /// When to look for an alert over an app that started and is not in front.
@@ -62,11 +68,30 @@ const ALERT: Duration = Duration::from_secs(2);
 const CHANGE: Duration = Duration::from_millis(1500);
 /// What is good enough to compare two frames.
 const MOTION_QUALITY: f64 = 0.4;
+/// The most of a recording in one answer, so that neither side holds a long one in memory.
+const VIDEO_PART: usize = 4 << 20;
+/// How long the runner may take to drop a recording that was read.
+const DROPPED: Duration = Duration::from_secs(5);
+/// How far apart the taps of several land at most. The runner sends them as one stream, 120 ms apart, where XCTest
+/// can send one. Elsewhere each is an event of its own, which testmanagerd answers some 230 ms after its lift.
+const TAP_EVERY: Duration = Duration::from_millis(260);
+/// As long as a list goes on after a fling: one of UIKit's rests within about three seconds.
+const COASTS: Duration = Duration::from_secs(3);
+/// How long the banner of a notification that took a press may stay.
+const BANNER_LEAVES: Duration = Duration::from_secs(1);
+/// How long a system alert gets to leave after a tap on it.
+const ALERT_LEAVES: Duration = Duration::from_secs(1);
+/// How long the app under a system alert gets to be in front again after the alert went.
+const FRONT_AGAIN: Duration = Duration::from_secs(1);
+/// How long SpringBoard is not asked for a banner again after it had none. Asking takes as long as reading the app, a tenth
+/// of a second on an iPhone, and a banner stays for some five seconds.
+const BANNER_GAP: Duration = Duration::from_secs(1);
 
 /// What Xcode's tools do on the Mac that holds the device, and the runner cannot.
 pub trait Host: Send + Sync {
-    /// Starts an app or brings it to the front.
-    fn launch(&self, params: &AppOpenParams, bundle_id: &str, call: &Call) -> Outcome<()>;
+    /// Starts an app or brings it to the front. `true` when the app got the link of `params` to start with, so it is not
+    /// opened once more.
+    fn launch(&self, params: &AppOpenParams, bundle_id: &str, call: &Call) -> Outcome<bool>;
     /// Ends an app; one that does not run is left at that.
     fn terminate(&self, bundle_id: &str, call: &Call) -> Outcome<()>;
     fn install(&self, params: &AppInstallParams, call: &Call) -> Outcome<InstalledAppInfo>;
@@ -91,6 +116,14 @@ pub struct Session {
     web: bool,
     /// Screen pixels per point.
     scale: f64,
+    /// Where the recording that runs on the device goes once it is stopped.
+    video: Option<PathBuf>,
+    /// What the app that the session opened showed as it left the front, while another one is there.
+    behind: Option<Vec<RawNode>>,
+    /// When SpringBoard last had no banner.
+    no_banner: Option<Instant>,
+    /// Until when a list that this session set going may coast.
+    coasts_until: Option<Instant>,
 }
 
 /// What an action does until the input goes out can be done again; what fails later cannot.
@@ -131,7 +164,22 @@ impl Session {
             }
             Ok(link)
         });
-        Self { client: Client::new(link, Some(restart)), host, app: None, web: false, scale }
+        Self { client: Client::new(link, Some(restart)), host, app: None, web: false, scale, video: None, behind: None, no_banner: None, coasts_until: None }
+    }
+
+    /// A session on a runner that may still record for a run that was killed. Nobody else ends that recording, and until
+    /// the runner ends it takes screenshots, which slows every read of this session.
+    pub fn open(link: Link, scale: f64, host: Arc<dyn Host>, start: impl FnMut(&Call) -> Outcome<Link> + Send + 'static, call: &Call) -> Outcome<Self> {
+        let mut session = Self::new(link, scale, host, start);
+        session.discard_video(call)?;
+        Ok(session)
+    }
+
+    /// Ends the recording on the device and drops its file. Nothing changes when this is asked twice, so it is sent again
+    /// when its answer is lost.
+    fn discard_video(&mut self, call: &Call) -> Outcome<()> {
+        self.video = None;
+        self.client.send(Effect::Read, json!({ "op": "video_discard" }), call).map(drop)
     }
 
     /// Forgets an app that was ended or removed, which a failure may have done all the same.
@@ -142,6 +190,16 @@ impl Session {
             self.client.restore = None;
         }
         outcome
+    }
+
+    /// Waits until an app that was ended is no longer the one in front. The device names it for a moment after its process
+    /// is gone, and what is asked of the app in front in that moment goes to no process at all.
+    fn wait_until_left(&mut self, bundle_id: &str, call: &Call) -> Outcome<()> {
+        let left = call.until(CHANGE, BOUNDS_GAP, || {
+            let front: Front = self.read(json!({ "op": "foreground_app" }), call)?;
+            Ok((front.bundle_id != bundle_id).then_some(()))
+        });
+        after_input(left)?.ok_or_else(|| DriverFailure::engine(format!("{}: {bundle_id} was ended and stayed in front", call.label())).delivered())
     }
 
     fn read<T: serde::de::DeserializeOwned>(&mut self, request: Value, call: &Call) -> Outcome<T> {
@@ -157,40 +215,86 @@ impl Session {
     }
 
     fn read_tree(&mut self, request: Value, call: &Call) -> Outcome<RawSnapshot> {
+        self.read_capture(request, call).map(|(capture, took)| capture.into_snapshot(took))
+    }
+
+    /// The runner's answer, and how many milliseconds it took.
+    fn read_capture(&mut self, request: Value, call: &Call) -> Outcome<(Capture, f64)> {
         let started = Instant::now();
         loop {
-            match self.read::<Capture>(request.clone(), call) {
-                Ok(capture) => return Ok(capture.into_snapshot(started.elapsed().as_secs_f64() * 1000.0)),
-                // An app that just started, or is busy, does not answer accessibility yet.
-                Err(failure) if failure.message.contains("kAXError") && started.elapsed() < ACCESSIBLE => call.wait(BOUNDS_GAP)?,
+            let read = self.read::<Capture>(request.clone(), call);
+            match read.and_then(|capture| self.around_popover(capture, &request, call)) {
+                Ok(capture) => return Ok((capture, started.elapsed().as_secs_f64() * 1000.0)),
+                // An app that just started, or is busy, does not answer accessibility yet: with an error, or with no tree at all.
+                Err(failure) if NOT_ACCESSIBLE.iter().any(|said| failure.message.contains(said)) && started.elapsed() < ACCESSIBLE => {
+                    call.wait(BOUNDS_GAP)?;
+                }
                 Err(failure) => return Err(failure),
             }
         }
+    }
+
+    /// A popover hides the screen it opened on from VoiceOver, and the user still sees that screen around it. A second read
+    /// has all of it.
+    fn around_popover(&mut self, capture: Capture, request: &Value, call: &Call) -> Outcome<Capture> {
+        if !capture.has_popover_alone() {
+            return Ok(capture);
+        }
+        let mut everything = request.clone();
+        everything["behind"] = true.into();
+        Ok(capture.with_screen_behind_popover(self.read(everything, call)?))
+    }
+
+    /// The app in front. With it comes the app that the session opened, when `behind` asks for it and it is another one
+    /// that still answers.
+    fn front(&mut self, behind: bool, call: &Call) -> Outcome<(RawSnapshot, Option<Capture>)> {
+        let (mut capture, took) = self.read_capture(json!({ "op": "snapshot", "opened": self.app.as_ref().filter(|_| behind) }), call)?;
+        let opened = capture.take_opened();
+        Ok((capture.into_snapshot(took), opened))
     }
 
     /// The screen as the user sees it. While a system alert is up, SpringBoard is the app in front, and its tree holds the
     /// home screen instead of the app that the alert covers.
     fn look(&mut self, call: &Call) -> Outcome<RawSnapshot> {
         let started = Instant::now();
-        let mut front = self.capture(None, call)?;
+        // An app that left the front is read once. iOS stops it a moment later, and a read that is out then gets no answer.
+        let asks = self.behind.is_none();
+        let (mut front, mut behind) = self.front(asks, call)?;
         let web = tree::has_web_content(&front.nodes);
         if web && !std::mem::replace(&mut self.web, web) {
             // The first read of a web page makes WebKit prepare it, and gives frames that start at the page and not the screen.
             call.wait(WEB_PAGE)?;
-            front = self.capture(None, call)?;
+            let (again, newer) = self.front(asks && behind.is_none(), call)?;
+            (front, behind) = (again, newer.or(behind));
         }
         self.web = web;
-        if front.app_bundle_id.as_deref() != Some(SPRINGBOARD) {
+        let alert = if front.app_bundle_id.as_deref() == Some(SPRINGBOARD) { tree::alert(&front.nodes) } else { None };
+        let Some(alert) = alert else {
+            if front.app_bundle_id == self.app {
+                self.behind = None;
+            } else if let Some(behind) = behind {
+                // It is listed as it answered. iOS stops it before a second read of what its popover hides could come back.
+                self.behind = Some(behind.into_snapshot(0.0).nodes);
+            }
             return Ok(front);
-        }
-        let Some(alert) = tree::alert(&front.nodes) else { return Ok(front) };
+        };
         let known = self.app.clone();
         let covered: Front = self.read(json!({ "op": "foreground_app", "app": known }), call)?;
-        let under = match known.filter(|known| *known == covered.bundle_id) {
-            Some(app) => Some(self.capture(Some(&app), call)?),
-            None => None,
+        let under = match (known.filter(|known| *known == covered.bundle_id), behind) {
+            // The app under an alert still runs, so it answers the second read that a popover of its own needs.
+            (Some(app), Some(behind)) => Some(self.around_popover(behind, &json!({ "op": "snapshot", "app": app }), call)?.into_snapshot(0.0)),
+            (Some(app), None) => Some(self.capture(Some(&app), call)?),
+            // The alert is over another app or the home screen, and the app that the session opened is behind as before.
+            (None, Some(behind)) => {
+                self.behind = Some(behind.into_snapshot(0.0).nodes);
+                None
+            }
+            (None, None) => None,
         };
         let unread = under.is_none();
+        if !unread {
+            self.behind = None;
+        }
         let mut shown = tree::over(under, front, alert);
         if unread {
             shown.truncated = true;
@@ -200,6 +304,64 @@ impl Session {
         Ok(shown)
     }
 
+    /// What the app that the session opened showed as it left the front, while another one is there.
+    fn behind(&self, front: &RawSnapshot) -> Option<(String, Vec<RawNode>)> {
+        let app = self.app.clone().filter(|app| front.app_bundle_id.as_deref() != Some(app))?;
+        self.behind.clone().map(|nodes| (app, nodes))
+    }
+
+    /// The banner of a notification, which SpringBoard draws over the app in front and lists in its own tree.
+    fn banner(&mut self, call: &Call) -> Outcome<Option<Vec<RawNode>>> {
+        if self.no_banner.is_some_and(|at| at.elapsed() < BANNER_GAP) {
+            return Ok(None);
+        }
+        self.banner_now(call)
+    }
+
+    /// The same as SpringBoard lists it now, whatever it listed a moment ago.
+    fn banner_now(&mut self, call: &Call) -> Outcome<Option<Vec<RawNode>>> {
+        let home = self.read::<Capture>(json!({ "op": "snapshot", "app": SPRINGBOARD }), call);
+        call.check()?;
+        let banner = home.ok().and_then(|home| tree::banner(&home.into_snapshot(0.0).nodes));
+        self.no_banner = banner.is_none().then(Instant::now);
+        Ok(banner)
+    }
+
+    /// The screen, with such a banner over the app when `banner` asks for it. An alert of SpringBoard's is there already.
+    fn sight(&mut self, banner: bool, call: &Call) -> Outcome<RawSnapshot> {
+        let mut screen = self.look(call)?;
+        // The browser of a sign in session is a service's, and its elements name it. A banner comes down over that too.
+        let system = screen.app_bundle_id.as_deref() == Some(SPRINGBOARD) || screen.nodes.iter().any(|node| node.bundle_id.as_deref() == Some(SPRINGBOARD));
+        if banner
+            && !system
+            && let Some(banner) = self.banner(call)?
+        {
+            tree::under_banner(&mut screen.nodes, banner);
+        }
+        Ok(screen)
+    }
+
+    /// Whether the banner under a press is still there a second later, and still the one that `asked` listed. Another
+    /// notification can take its place in the same frame, and a second press would open that one.
+    fn keeps_banner(&mut self, pressed: Point, asked: &RawSnapshot, call: &Call) -> Outcome<bool> {
+        let says = |banner: &[RawNode]| banner.iter().map(|node| node.label.clone()).collect::<Vec<_>>();
+        let before = tree::banner(&asked.nodes).map(|banner| says(&banner));
+        let gone = call.until(BANNER_LEAVES, BOUNDS_GAP, || {
+            let banner = self.banner_now(call)?;
+            let stays = banner.is_some_and(|banner| banner[0].rect.contains(pressed) && Some(says(&banner)) == before);
+            Ok((!stays).then_some(()))
+        })?;
+        Ok(gone.is_none())
+    }
+
+    /// Waits until what came in takes touches. The picture only says when, so one that cannot be read is no reason not to tap.
+    fn come_in(&mut self, call: &Call) -> Outcome<()> {
+        match self.settle(&COME_IN, call) {
+            Err(failure) if failure.code != DriverErrorCode::EngineFailure => Err(failure),
+            _ => Ok(()),
+        }
+    }
+
     /// Where to act: the center the element has once it holds still, or the point as given.
     fn aim(&mut self, point: Point, target: Option<&NodeTarget>, call: &Call) -> Outcome<Point> {
         target.map_or(Ok(point), |target| self.place(target, call))
@@ -207,22 +369,66 @@ impl Session {
 
     /// The center of an element that holds still and that a tap reaches.
     fn place(&mut self, target: &NodeTarget, call: &Call) -> Outcome<Point> {
-        let mut screen = self.look(call)?;
+        self.placed(target, call).map(|(point, _)| point)
+    }
+
+    /// The same, with the screen that it was found on.
+    fn placed(&mut self, target: &NodeTarget, call: &Call) -> Outcome<(Point, RawSnapshot)> {
+        self.held(target, 1, call).map(|(hold, screen)| (hold.rect.center(), screen))
+    }
+
+    /// Where a tap reaches an element and whether it never stopped, with the screen that it was found on. More than one of
+    /// the `touches` wait for it to hold still.
+    fn held(&mut self, target: &NodeTarget, touches: u32, call: &Call) -> Outcome<(Hold, RawSnapshot)> {
+        let system = target.bundle_id.as_deref() == Some(SPRINGBOARD);
+        let mut screen = self.sight(system, call)?;
         let mut read = true;
-        let rect = wait_until_in_place(BoundsTracker::new(screen.viewport), call, || {
-            if !std::mem::take(&mut read) {
-                screen = self.look(call)?;
+        let mut listed = None;
+        // A row of a list that this session flung slows down on a steady course, and a touch that met it on its way would
+        // only stop the list. So until a fling has ended no element is met on its way.
+        let coasts_until = self.coasts_until;
+        let tracker_of = |viewport| coasts_until.map_or_else(|| BoundsTracker::new(viewport), |end| BoundsTracker::after_fling(viewport, end));
+        let mut tracker = tracker_of(screen.viewport).for_touches(touches);
+        let hold = loop {
+            let hold = wait_until_in_place(tracker, call, || {
+                if !std::mem::take(&mut read) {
+                    screen = self.sight(system, call)?;
+                }
+                let found = target.find(&screen.nodes, screen.app_bundle_id.as_deref());
+                listed = found.map(|node| node.index as usize);
+                Ok(found.map(Seen::from))
+            })?;
+            // One that is met on its way is touched ahead of where it was read, and the read tells only of its center that
+            // neither the keyboard nor a bar is over it. Where one is, it is read again.
+            let hidden = hold.moves && listed.is_some_and(|node| !tree::takes_tap_at(&screen, node, hold.rect.center()));
+            if !hidden {
+                break hold;
             }
-            Ok(target.find(&screen.nodes, screen.app_bundle_id.as_deref()).map(Seen::from))
-        })?;
-        if tree::is_presented(&screen.nodes, rect) {
-            // The picture only says when, so one that cannot be read is no reason not to tap.
-            match self.settle(&COME_IN, call) {
-                Err(failure) if failure.code != DriverErrorCode::EngineFailure => return Err(failure),
-                _ => {}
-            }
+            tracker = tracker_of(screen.viewport).after_cover_ahead();
+        };
+        if !hold.moves && tree::is_presented(&screen.nodes, hold.rect) {
+            self.come_in(call)?;
         }
-        Ok(rect.center())
+        Ok((hold, screen))
+    }
+
+    /// Waits for a system alert that took a tap at `pressed` to go, and for the app under it to be in front again. An alert
+    /// that stays as it is, as after a tap on its text, costs the whole wait.
+    fn leave_alert(&mut self, asked: &RawSnapshot, pressed: Point, call: &Call) -> Outcome<()> {
+        let on_alert = |node: &RawNode| node.role == "Alert" && node.bundle_id.as_deref() == Some(SPRINGBOARD) && node.rect.contains(pressed);
+        if !asked.nodes.iter().any(on_alert) {
+            return Ok(());
+        }
+        let shown = alert_text(asked);
+        let left = self.watch(ALERT_LEAVES, call, |screen| (alert_text(screen) != shown).then_some(()))?;
+        if left.is_some() && asked.app_bundle_id == self.app { self.take_front_again(call) } else { Ok(()) }
+    }
+
+    /// SpringBoard stays in front for some 200 ms after an alert of its own went. A read finds the app behind it until
+    /// then, so what answered the alert waits for the app to be in front, or for the next alert.
+    fn take_front_again(&mut self, call: &Call) -> Outcome<()> {
+        let settled = |screen: &RawSnapshot| (screen.app_bundle_id.as_deref() != Some(SPRINGBOARD) || tree::alert(&screen.nodes).is_some()).then_some(());
+        self.watch(FRONT_AGAIN, call, settled).map(drop)
     }
 
     /// Reads the screen until `found` answers, for `limit` at most.
@@ -277,8 +483,9 @@ impl Session {
     }
 
     /// Taps a field until it has the focus, and answers the screen then. An app that still loads loses the first tap, and a
-    /// second one on a field only moves its caret. A secret goes to the field at the point and to no other.
-    fn focus(&mut self, before: &RawSnapshot, point: Point, sensitive: bool, call: &Call) -> Outcome<RawSnapshot> {
+    /// second one on a field only moves its caret. `only` says why the text may go to the field at the point and to no
+    /// other, when it may not: it is a secret, or the field never stops, so that a neighbour may have taken its tap.
+    fn focus(&mut self, before: &RawSnapshot, point: Point, only: Option<&str>, call: &Call) -> Outcome<RawSnapshot> {
         let had = in_focus(before).map(|at| Naming::of(before, at));
         let aimed = app_of(before, before.nodes.iter().rposition(|node| node.rect.contains(point)));
         let wanted = field_at(before, point).map(|at| Naming::of(before, at));
@@ -307,8 +514,8 @@ impl Session {
             found = after_input(self.watch(FOCUS, call, focused))?;
         }
         if let Some((right, screen)) = found {
-            if sensitive && !right {
-                let why = format!("{}: a tap on the element gave another field the focus, and a secret goes to no other field", call.label());
+            if let Some(only) = only.filter(|_| !right) {
+                let why = format!("{}: a tap on the element gave another field the focus, and {only}", call.label());
                 return Err(DriverFailure::new(DriverErrorCode::ElementNotActionable, why).with_hint("fill the field that takes the focus").delivered());
             }
             return Ok(screen);
@@ -556,6 +763,60 @@ impl Session {
     fn image(&mut self, jpeg: Option<f64>, call: &Call) -> Outcome<Vec<u8>> {
         Ok(self.client.send(Effect::Read, json!({ "op": "screenshot", "jpeg": jpeg }), call)?.blob)
     }
+
+    /// Ends the recording on the device and copies its file here, whole or not at all. The runner keeps the file until it
+    /// is told to drop it, so all of this can be asked again.
+    fn fetch_video(&mut self, path: &Path, call: &Call) -> Outcome<VideoStopResult> {
+        let recorded: Recorded = self.read(json!({ "op": "video_stop" }), call)?;
+        let scratch = scratch(path);
+        let copied = (|| {
+            let mut file = std::fs::File::create(&scratch).map_err(|error| unwritable(path, &error))?;
+            let mut offset = 0;
+            while offset < recorded.bytes {
+                let request = json!({ "op": "video_read", "offset": offset, "length": VIDEO_PART.min(recorded.bytes - offset) });
+                let part = self.client.send(Effect::Read, request, call)?.blob;
+                if part.is_empty() {
+                    return Err(DriverFailure::engine(format!(
+                        "{}: the recording on the device ends after {offset} of {} bytes",
+                        call.label(),
+                        recorded.bytes
+                    )));
+                }
+                file.write_all(&part).map_err(|error| unwritable(path, &error))?;
+                offset += part.len();
+            }
+            drop(file);
+            std::fs::rename(&scratch, path).map_err(|error| unwritable(path, &error))
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&scratch);
+        }
+        copied.map(|()| VideoStopResult { path: path.to_string_lossy().into_owned(), duration_ms: recorded.duration_ms })
+    }
+}
+
+/// What the runner answers to `video_stop`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Recorded {
+    duration_ms: f64,
+    bytes: usize,
+}
+
+fn unwritable(path: &Path, error: &std::io::Error) -> DriverFailure {
+    DriverFailure::engine(format!("the recording could not be written to {}: {error}", path.display()))
+}
+
+/// Where a recording goes: a file of its own in a folder that is there.
+fn video_file(path: &str) -> Outcome<PathBuf> {
+    let path = PathBuf::from(path);
+    if !path.is_absolute() || !path.parent().is_some_and(Path::is_dir) {
+        return Err(DriverFailure::invalid_argument(format!("{} is not an absolute path in a directory that exists", path.display())));
+    }
+    if path.is_dir() {
+        return Err(DriverFailure::invalid_argument(format!("{} is a directory", path.display())));
+    }
+    Ok(path)
 }
 
 /// The text field at a point: the innermost, or the one with the focus around it.
@@ -718,7 +979,7 @@ fn compare(now: &str, old: &str, text: &str) -> Typed {
 /// Everything the alert on the screen says, since the next one may have the same title. Empty when none is up.
 fn alert_text(screen: &RawSnapshot) -> Vec<(&str, Option<&str>)> {
     let nodes = &screen.nodes;
-    let alert = tree::alert(nodes).map(|at| &nodes[at..subtree_ends(nodes)[at]]).unwrap_or_default();
+    let alert = tree::question(nodes).map(|at| &nodes[at..subtree_ends(nodes)[at]]).unwrap_or_default();
     alert.iter().map(|node| (node.role.as_str(), node.label.as_deref())).collect()
 }
 
@@ -768,18 +1029,6 @@ fn split_text(text: &str, most: usize) -> Vec<&str> {
     parts
 }
 
-/// Which button of an alert to press. The label decides, since iOS puts the button that agrees on either side; in a
-/// language it does not know, the place that iOS gives it most often does.
-fn answer(labels: &[&str], action: AlertAction) -> Option<usize> {
-    let last = labels.len().checked_sub(1)?;
-    alert_button(labels, action).or(Some(match action {
-        // Two buttons are side by side, the one that agrees last. More are in a column, the one that cancels last.
-        AlertAction::Accept if last > 1 => 0,
-        AlertAction::Dismiss if last < 2 => 0,
-        AlertAction::Accept | AlertAction::Dismiss => last,
-    }))
-}
-
 /// The size of a PNG, from its header.
 fn image_size(data: &[u8]) -> Option<(u32, u32)> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -805,8 +1054,12 @@ fn drag_start(screen: &RawSnapshot, keyboard: Rect) -> Option<Point> {
 }
 
 impl MobileSession for Session {
-    /// The runner stays, so the next session on the device starts in a millisecond; it ends itself when none comes.
-    fn close(&mut self, _call: &Call) -> Outcome<()> {
+    /// The runner stays, so the next session on the device starts in a millisecond; it ends itself when none comes. A
+    /// recording that nobody stopped would go on in it, and the next session ends one that is still there.
+    fn close(&mut self, call: &Call) -> Outcome<()> {
+        if self.video.is_some() {
+            let _ = self.discard_video(&call.cleanup(DROPPED));
+        }
         Ok(())
     }
 
@@ -820,15 +1073,17 @@ impl MobileSession for Session {
         };
         let fresh = params.relaunch || !params.arguments.is_empty() || !params.environment.is_empty();
         let mut acted = false;
+        let mut linked = false;
         if fresh || params.url.is_none() {
-            self.host.launch(params, bundle_id, call)?;
+            linked = self.host.launch(params, bundle_id, call)?;
             acted = true;
         }
-        if let Some(url) = params.url.as_deref() {
+        if let Some(url) = params.url.as_deref().filter(|_| !linked) {
             let opened = self.act(json!({ "op": "open_url", "url": url, "app": bundle_id }), call);
             after(acted, opened)?;
         }
         self.app = Some(bundle_id.to_owned());
+        self.behind = None;
         self.client.restore.clone_from(&self.app);
         let front = after_input(wait_for_front(&mut self.client, bundle_id, call))?;
         // An app answers accessibility once its first screen is up, and loses a tap that comes before.
@@ -837,8 +1092,10 @@ impl MobileSession for Session {
     }
 
     fn close_app(&mut self, bundle_id: &str, call: &Call) -> Outcome<()> {
-        let closed = self.host.terminate(bundle_id, call);
-        self.forget(bundle_id, closed)
+        let ended = self.host.terminate(bundle_id, call);
+        // A runner that has to start again for the wait would bring back the app it still has to restore.
+        self.forget(bundle_id, ended)?;
+        self.wait_until_left(bundle_id, call)
     }
 
     fn install_app(&mut self, params: &AppInstallParams, call: &Call) -> Outcome<InstalledAppInfo> {
@@ -876,9 +1133,16 @@ impl MobileSession for Session {
     }
 
     fn snapshot(&mut self, params: &SnapshotParams, call: &Call) -> Outcome<RawSnapshot> {
-        let mut screen = self.look(call)?;
+        let mut screen = self.sight(true, call)?;
+        let behind = self.behind(&screen);
         if params.interactive_only {
             tree::keep_interactive(&mut screen.nodes);
+        }
+        if let Some((app, mut nodes)) = behind {
+            if params.interactive_only {
+                tree::keep_interactive(&mut nodes);
+            }
+            put_behind(&mut screen.nodes, nodes, &app);
         }
         Ok(screen)
     }
@@ -895,13 +1159,34 @@ impl MobileSession for Session {
     }
 
     fn tap(&mut self, params: &TapParams, call: &Call) -> Outcome<()> {
-        let point = self.aim(params.point, params.target.as_ref(), call)?;
-        self.touch(point, call)
+        let Some(system) = params.target.as_ref().filter(|target| target.bundle_id.as_deref() == Some(SPRINGBOARD)) else {
+            let point = self.aim(params.point, params.target.as_ref(), call)?;
+            return self.touch(point, call);
+        };
+        let (point, asked) = self.placed(system, call)?;
+        self.touch(point, call)?;
+        // iOS takes no press on a banner that is still coming in, so one that stayed where it was is pressed once more.
+        // Nothing else of SpringBoard's is asked about: an alert button would pay for a read of the home screen.
+        if tree::is_on_banner(&asked, point) && after_input(self.keeps_banner(point, &asked, call))? {
+            after_input(self.touch(point, call))?;
+        }
+        after_input(self.leave_alert(&asked, point, call))
     }
 
     fn multi_tap(&mut self, params: &MultiTapParams, call: &Call) -> Outcome<()> {
-        let point = self.aim(params.point, params.target.as_ref(), call)?;
-        self.act(json!({ "op": "multi_tap", "x": point.x, "y": point.y, "count": params.count.max(1) }), call).map(drop)
+        let count = params.count.max(1);
+        let point = match &params.target {
+            Some(target) => self.held(target, count, call)?.0.rect.center(),
+            None => params.point,
+        };
+        // The runner taps on after the call is over, under whatever the test does next, and answers nothing until it is done.
+        let (needs, left) = (TAP_EVERY * count, call.remaining());
+        if needs > left {
+            let short =
+                format!("{}: {count} taps can take {} ms on this device, and {} ms of the timeout are left", call.label(), needs.as_millis(), left.as_millis());
+            return Err(DriverFailure::new(DriverErrorCode::ElementNotActionable, short).with_hint("raise the timeout"));
+        }
+        self.act(json!({ "op": "multi_tap", "x": point.x, "y": point.y, "count": count }), call).map(drop)
     }
 
     fn long_press(&mut self, params: &LongPressParams, call: &Call) -> Outcome<()> {
@@ -910,16 +1195,28 @@ impl MobileSession for Session {
     }
 
     fn swipe(&mut self, params: &SwipeParams, call: &Call) -> Outcome<()> {
-        self.stroke(params.from, params.to, 0, params.duration_ms, call)
+        let outcome = self.stroke(params.from, params.to, 0, params.duration_ms, call);
+        self.coasts_until = Some(Instant::now() + COASTS);
+        outcome
     }
 
     fn drag(&mut self, params: &DragParams, call: &Call) -> Outcome<()> {
         let from = self.aim(params.from, params.target.as_ref(), call)?;
-        self.stroke(from, params.to, params.hold_ms, params.duration_ms, call)
+        let outcome = self.stroke(from, params.to, params.hold_ms, params.duration_ms, call);
+        self.coasts_until = Some(Instant::now() + COASTS);
+        outcome
     }
 
     fn fill(&mut self, params: &FillParams, call: &Call) -> Outcome<()> {
-        let point = self.aim(params.point, params.target.as_ref(), call)?;
+        let (point, moves) = match &params.target {
+            Some(target) => self.held(target, 1, call).map(|(hold, _)| (hold.rect.center(), hold.moves))?,
+            None => (params.point, false),
+        };
+        let only = match (params.sensitive, moves) {
+            (true, _) => Some("a secret goes to no other field"),
+            (false, true) => Some("the element never stops, so the field that took the tap may not be it"),
+            (false, false) => None,
+        };
         let screen = self.look(call)?;
         if !is_meant(&screen, point, params) {
             let why = format!("{}: another element took the place of the field, or it no longer hides its text", call.label());
@@ -928,7 +1225,7 @@ impl MobileSession for Session {
         if field_at(&screen, point).is_some_and(|at| screen.nodes[at].focused) {
             self.replace_text(&screen, point, params, call)?;
         } else {
-            let screen = self.focus(&screen, point, params.sensitive, call)?;
+            let screen = self.focus(&screen, point, only, call)?;
             after_input(self.replace_text(&screen, point, params, call))?;
         }
         Ok(())
@@ -991,6 +1288,9 @@ impl MobileSession for Session {
 
     /// Presses the navigation bar's back button, or swipes from the left edge where there is none.
     fn back(&mut self, call: &Call) -> Outcome<()> {
+        // UIKit drops a tap on the button, and a swipe from the edge, while an alert that was just answered still leaves or a
+        // screen still comes in. Accessibility lists the button all the while as if it took one.
+        self.come_in(call)?;
         let screen = self.look(call)?;
         let nodes = &screen.nodes;
         let named = nodes.iter().find(|node| node.identifier.as_deref() == Some("BackButton") && node.hittable);
@@ -1024,45 +1324,64 @@ impl MobileSession for Session {
     }
 
     fn alert(&mut self, action: AlertAction, call: &Call) -> Outcome<()> {
-        let up = |screen: &RawSnapshot| tree::alert(&screen.nodes).map(|at| (at, screen.clone()));
+        let up = |screen: &RawSnapshot| tree::question(&screen.nodes).map(|at| (at, screen.clone()));
         let Some((at, screen)) = self.watch(ALERT, call, up)? else {
             return Err(DriverFailure::new(DriverErrorCode::ElementNotFound, format!("{}: no alert is on the screen", call.label())).retryable());
         };
         let alert = &screen.nodes[at..subtree_ends(&screen.nodes)[at]];
         let buttons: Vec<&RawNode> = alert.iter().filter(|node| node.role == "Button" && node.enabled && !node.rect.is_empty()).collect();
         let labels: Vec<&str> = buttons.iter().map(|button| button.label.as_deref().unwrap_or_default()).collect();
-        let Some(chosen) = answer(&labels, action) else {
-            return Err(DriverFailure::new(DriverErrorCode::ElementNotActionable, format!("{}: the alert has no button", call.label())));
-        };
-        let target = NodeTarget {
-            role: buttons[chosen].role.clone(),
-            identifier: buttons[chosen].identifier.clone(),
-            label: buttons[chosen].label.clone(),
-            rect: buttons[chosen].rect,
-            parent: None,
-            secure: false,
-            bundle_id: None,
-            content: None,
-        };
         let shown = alert_text(&screen);
-        // An alert grows as it appears, and a tap on its first frame misses the button.
-        let point = self.place(&target, call)?;
+        // Each button of a sheet is one of its actions unless it cancels it, so neither a name that refuses nor a place among
+        // them is what dismisses one. A tap beside it does, where there is room for one.
+        let sheet = action == AlertAction::Dismiss && (screen.nodes[at].role == "Sheet" || tree::beside_popover(&screen.nodes, at).is_some());
+        let named = if sheet { cancel_button(&labels) } else { alert_button(&labels, action) };
+        let (placed, tap) = if sheet && named.is_none() {
+            self.come_in(call)?;
+            (None, "a tap beside it".to_owned())
+        } else {
+            // The label decides, since iOS puts the button that agrees on either side. In a language that is not known here,
+            // the place of the button does.
+            let frames: Vec<Rect> = buttons.iter().map(|button| button.rect).collect();
+            let Some(chosen) = named.or_else(|| alert_button_by_place(&frames, action)) else {
+                return Err(DriverFailure::new(DriverErrorCode::ElementNotActionable, format!("{}: the alert has no button", call.label())));
+            };
+            let target = NodeTarget {
+                role: buttons[chosen].role.clone(),
+                identifier: buttons[chosen].identifier.clone(),
+                label: buttons[chosen].label.clone(),
+                rect: buttons[chosen].rect,
+                parent: None,
+                secure: false,
+                bundle_id: None,
+                content: None,
+                by_identifier: false,
+            };
+            // An alert grows as it appears, and a tap on its first frame misses the button.
+            (Some(self.place(&target, call)?), format!("a tap on \"{}\"", labels[chosen]))
+        };
         // Another alert may offer the same button for something else.
-        if alert_text(&self.look(call)?) != shown {
-            let label = target.label.unwrap_or_default();
-            let why = format!("{}: the alert went away before \"{label}\" was tapped", call.label());
+        let now = self.look(call)?;
+        if alert_text(&now) != shown {
+            let why = format!("{}: the alert went away before {tap}", call.label());
             return Err(DriverFailure::new(DriverErrorCode::ElementNotFound, why).retryable());
         }
+        // A sheet grows as it appears too, so what is beside it is looked for where it is now.
+        let beside = || tree::question(&now.nodes).and_then(|at| tree::beside_popover(&now.nodes, at));
+        let Some(point) = placed.or_else(beside) else {
+            let why = format!("{}: {NO_WAY_OUT}", call.label());
+            return Err(DriverFailure::new(DriverErrorCode::ElementNotActionable, why).with_hint(NO_WAY_OUT_HINT));
+        };
         // iOS drops a touch on a system alert that has just come up, so one that stayed as it was is tapped once more.
         for again in [false, true] {
             after(again, self.touch(point, call))?;
             let gone = |screen: &RawSnapshot| (alert_text(screen) != shown).then_some(());
             if after_input(self.watch(CHANGE, call, gone))?.is_some() {
-                return Ok(());
+                let over_app = screen.nodes[at].bundle_id.as_deref() == Some(SPRINGBOARD) && screen.app_bundle_id == self.app;
+                return if over_app { after_input(self.take_front_again(call)) } else { Ok(()) };
             }
         }
-        let label = target.label.unwrap_or_default();
-        Err(DriverFailure::engine(format!("{}: the alert stayed after a tap on \"{label}\"", call.label())).delivered())
+        Err(DriverFailure::engine(format!("{}: the alert stayed after {tap}", call.label())).delivered())
     }
 
     fn is_locked(&mut self, call: &Call) -> Outcome<bool> {
@@ -1106,6 +1425,32 @@ impl MobileSession for Session {
     fn write_clipboard(&mut self, text: &str, call: &Call) -> Outcome<()> {
         self.act(json!({ "op": "clipboard_write", "text": text }), call).map(drop)
     }
+
+    /// The runner records, since nothing on the Mac sees a phone's screen: it encodes screenshots as it takes them.
+    fn start_video(&mut self, params: &VideoStartParams, call: &Call) -> Outcome<()> {
+        if self.video.is_some() {
+            return Err(DriverFailure::invalid_argument("a recording already runs").with_hint("stop it first"));
+        }
+        let path = video_file(&params.path)?;
+        let started = self.act(json!({ "op": "video_start", "showTouches": params.show_touches }), call);
+        // One that may run is stopped like one that does.
+        if started.as_ref().map_or_else(|failure| failure.delivered, |_| true) {
+            self.video = Some(path);
+        }
+        started.map(drop)
+    }
+
+    fn stop_video(&mut self, call: &Call) -> Outcome<VideoStopResult> {
+        let path = self.video.clone().ok_or_else(|| DriverFailure::invalid_argument("no recording runs"))?;
+        match self.fetch_video(&path, call) {
+            // Its file can take longer than the call, and then the next one asks for it again.
+            Err(failure) if matches!(failure.code, DriverErrorCode::Timeout | DriverErrorCode::Cancelled) => Err(failure),
+            fetched => {
+                let _ = self.discard_video(&call.cleanup(DROPPED));
+                fetched.map_err(DriverFailure::delivered)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1119,18 +1464,6 @@ mod tests {
         let family = "ab \u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}";
         assert_eq!(split_text(family, 6), ["ab ", &family[3..]]);
         assert_eq!(split_text("", 5), [""; 0]);
-    }
-
-    #[test]
-    fn an_alert_is_answered_by_its_labels_and_then_by_its_layout() {
-        let both = |labels: &[&str]| (answer(labels, AlertAction::Accept), answer(labels, AlertAction::Dismiss));
-        // The one a simulator's driver presses as well.
-        assert_eq!(both(&["Allow Once", "Allow While Using App", "Don\u{2019}t Allow"]), (Some(1), Some(2)));
-        assert_eq!(both(&["OK"]), (Some(0), Some(0)));
-        // Labels in a language it does not know.
-        assert_eq!(both(&["Abbrechen", "Weiter"]), (Some(1), Some(0)));
-        assert_eq!(both(&["Eins", "Zwei", "Abbrechen"]), (Some(0), Some(2)));
-        assert_eq!(both(&[]), (None, None));
     }
 
     #[test]

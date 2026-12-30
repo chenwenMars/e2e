@@ -68,6 +68,17 @@ them.
 | `E2E_IOS_BUNDLE_PREFIX` | Start of the runner's bundle ids. Default: `dev.e2e.` and the team id in lowercase |
 | `E2E_IOS_ALLOW_PROVISIONING_UPDATES` | `1` or `true` lets Xcode register the phone and create provisioning profiles in the team's account. Off by default |
 
+A recording of a physical device is made from screenshots, so it has fewer
+frames a second than a simulator's: about 7 on an iPhone 16.
+
+The taps of `doubleTap()` and `tap({ count })` land about 120 ms apart on a
+physical iPhone or iPad, measured on iOS 27. Where XCTest cannot send
+them as one event, each tap is an event of its own, and they land about 260 ms
+apart: too slow for a double tap recognizer that waits 200 ms for the second
+tap, as the one of react-native-gesture-handler does by default. A count fails
+before the first tap when 260 ms a tap does not fit in the call's timeout, and
+says how long it can take: raise `timeout` for it.
+
 ### iOS locators
 
 The tabs at the top of an iPad are `tab`s in locators, as the ones at the bottom
@@ -76,6 +87,31 @@ of an iPhone are. UIKit gives them no test id, so find them by name:
 
 A SwiftUI `Menu` is a `button` in locators. Tapping a menu in a `List` presses
 its trigger inside the row.
+
+A text that its app marks as a link is a `link`, such as a React Native `Text`
+with `accessibilityRole="link"`.
+
+A button that iOS also marks as a heading is a `button`, such as the header of
+a SwiftUI `DisclosureGroup`.
+
+`toBeEditable()` reads from UIKit whether a native field takes text. A text
+field is editable unless it is disabled, and a text view that cannot be edited
+is read-only. A field of a web view has no read-only state, and neither has a
+text view whose app sets its accessibility traits itself.
+
+While a popover is open, such as the calendar of a compact date picker, locators
+also find what it leaves in view of the screen behind it. Those nodes take no
+tap until the popover closes.
+
+A read takes longer while a popover is open, because the screen is read twice:
+once for the popover and once for what is behind it. With the calendar of a
+compact date picker open (about 210 nodes), a read took 67 ms on a simulator
+(iOS 26.2) and 224 ms on an iPhone 16 (iOS 27.3). The same calendar shown
+inline, read once, took 48 ms and 131 ms. A modal screen costs a simulator one
+small request more: a read took 13 ms with a full screen modal open (11 nodes)
+and 22 ms on the screen behind it (47 nodes). These are medians of 15 to 21
+reads on an M4 Pro Mac that was busy with other runs, at a load average of 13
+to 24.
 
 ### Typing on a simulator during a run
 
@@ -120,18 +156,41 @@ by the text and descriptions inside it, joined with `, ` as on iOS. Controls and
 fields nested in it are left out. So `getByRole('button', 'Save')` finds a
 Jetpack Compose `Button` that holds `Text("Save")`.
 
+A text field with no description of its own is named by its hint, also once it
+holds text: `getByLabel('Email')` finds a field whose hint is `Email` before and
+after a fill.
+
 Android describes a Compose tab or switch, and some React Native roles, in the
 language of the device. The engine knows the English descriptions only. In
 another language a Compose tab or switch is a `group` that takes no name from
 its content, so find it by test ID or text there.
 
+### Values of Android sliders
+
+A `SeekBar`, a Compose `Slider`, or a progress bar whose app wrote no state has
+its position as its value: `30`, where Android says `30%`, `30.0`, or
+`30 percent.`. A state the app wrote stays the value as written: `4 of 5`,
+`0 seconds`, `30 dB`, `$120`.
+
+The engine tells the two apart by the form of the text, so two cases read
+wrong. A state of the app that ends in a full stop and holds the same number as
+the percentage reads as the position: `30 dB.` on a range of 0 to 100 reads
+`30`. And Compose writes its percentage in the language of the device: in
+Finnish, Japanese, Russian, and others where it does not end in a full stop or
+holds another sign, it stays the value as written (`30 prosenttia`).
+
 ### Android app launch
 
-Unlock the Android device before opening an app or deep link. The engine
-reports a locked screen before launching or restarting the app.
+Before it opens an app or deep link on Android, the engine turns on a display
+that is off and leaves a lock screen that takes only a swipe. It never enters a
+PIN, pattern, or password: unlock that device first. The engine reports its
+locked screen before launching or restarting the app.
 
 An emulator that the engine boots leaves its lock screen by itself, unless the
 lock has a PIN, pattern, or password.
+
+A session that opens while Android is still starting, as after the device or
+its system restarted, waits for it for up to 30 seconds.
 
 ### Swipes on a simulator and on Android
 
@@ -168,35 +227,42 @@ or `DROIDSIM_`.
 
 What to expect:
 
-- Jetpack Compose and classic views work, with test tags and resource ids.
-  React Native has no `testID` here. A WebView shows up as one element with
-  nothing in it.
-- An app whose activity extends `AppCompatActivity`, as a React Native one does,
-  often crashes as it starts. Start it again, or use an Android emulator. An
-  activity that extends `ComponentActivity` starts every time.
-- apksim says less of a screen than Android does. It leaves out headings, hints,
-  and the value of a slider. For classic views it also leaves out the `tab` role
-  and what is checked or selected, so `check()` is refused and `toBeChecked()`
-  fails. **`isChecked()` is `false` and `toBeChecked({ checked: false })` passes
-  even when the box is checked.** Tap the control, and assert on what the app
-  shows after it.
-- A field's text is held back, as a password's is, until the field had the
-  focus. apksim does not say which fields are passwords before that.
-- `sensitive` input is refused with `UNSUPPORTED_CAPABILITY`. If an app crashes,
-  apksim writes the text that was typed to
-  `~/.apksim/run/<instance>/last_crash.txt`, and
-  [SECURITY.md](https://github.com/e2e-inc/e2e/blob/main/SECURITY.md) keeps
-  secrets out of logs. Use an Android emulator for passwords and other secrets.
-- A fill into a password field counts as sensitive too, and so does one into a
-  field whose text is still held back. If that field is no password, tap it,
-  then retry until the driver knows its type:
-  `await expect(() => field.fill('Ada')).toPass()`.
+- The first `open` of an app installs a helper, `dev.e2e.android`, into the
+  instance and starts the app with it. The engine reads the screen through the
+  helper, as on a device: React Native `testID`s, Compose test tags, resource
+  ids, roles, headings, hints, and what is checked or selected.
+- A screen with a WebView crashes the app. apksim has no WebView for an app
+  that starts with a helper.
+- An activity that extends `AppCompatActivity`, as a React Native one does,
+  crashes as it starts now and then. That is rare on a quiet machine. With
+  three instances running at once, up to one start in five crashed. The error
+  names the signal and the crash report. Open the app again, or use an Android
+  emulator. An activity that extends `ComponentActivity` starts every time.
+- `fill()` sets the text inside the app, where apksim logs nothing. It takes
+  `sensitive` text and fills password fields. A field that refuses text set
+  that way gets it typed through apksim instead. `sensitive` text and password
+  fields never go that way, nor does a field that gives its keyboard no input
+  type: the helper types into those.
+- Typed text (`type()`, `pressSequentially()`, and a fill the field refused to
+  take directly) goes through apksim, which writes it to
+  `~/.apksim/run/<instance>/last_crash.txt` if the app crashes. Text typed into
+  a password field goes through the helper instead and is not written. A
+  character there that no key types fails with `INVALID_ARGUMENT`: fill the
+  field instead. `sensitive` text is never typed: fill the field with it.
+- The app's clock is in UTC, whatever the time zone of your machine.
+- An app that something else started in the instance has no helper. apksim then
+  says less of its screen: no React Native `testID`, headings, hints, or slider
+  values, and for classic views no `tab` role and nothing about what is checked
+  or selected, so `toBeChecked({ checked: false })` passes there even when the
+  box is checked. `fill()` types its text through apksim there, and `sensitive`
+  input and password fields are refused with `UNSUPPORTED_CAPABILITY`.
+  `app.open({ restart: true })` starts it with the helper.
 - An instance directory that other users can write in is refused. Run
   `chmod go-w` on it.
 - The session ends the app it started when it closes.
 - There is no home screen, lock, biometrics, clipboard, Wi-Fi or airplane mode,
-  locale, video, or saved app state. Every permission is granted, and none can
-  be denied.
+  locale, video, or saved app state, and no other app: a link that leaves the
+  app opens nothing. Every permission is granted, and none can be denied.
 
 ## Move from `@e2e-dev/mobile`
 
@@ -222,8 +288,9 @@ covers them. These parts differ:
 - **Links into a closed app:** `screen.navigate()` starts the app with the link
   itself, so the app builds the screens behind the linked one. An iOS simulator
   does this for a custom scheme the app declares, when the target has no launch
-  arguments. Otherwise, and on a physical iPhone, the app starts first and then
-  gets the link.
+  arguments. A physical iPhone does it for every link, with or without launch
+  arguments: a web link goes to the app too, and not to the browser. Otherwise
+  the app starts first and then gets the link.
 - **Crashed apps on Android:** `app.open()` and `screen.navigate()` restart an app
   that shows its crash dialog, with the target's launch arguments and
   permissions.
@@ -234,6 +301,11 @@ covers them. These parts differ:
 - **Names on Android:** a control with no label [takes its name from its
   content](#names-of-android-controls), and the tabs and switches of Jetpack
   Compose have the `tab` and `switch` roles on a device set to English.
+- **Values, images, and toasts on Android:** a `SeekBar` or a Compose `Slider`
+  has [its position as its value](#values-of-android-sliders) (`30`), an image
+  that takes taps has the role `button`, and the message of a toast is on the
+  screen for as long as it shows. A toast takes no touches, so a tap on its
+  message is refused as covered.
 - **Replay cache:** recordings carry over. Re-record an Android step that taps
   something the keyboard now covers.
 - **Touches at a point:** `screen.swipe({ from, to })` waits for the screen to
@@ -242,9 +314,56 @@ covers them. These parts differ:
   and `screen.tapAt()` wait until 650 ms after that read, because iOS drops
   touches on a sheet that is moving in. Without such a read they wait only for
   `transition`.
+- **Screens that never stop moving:** something that moves in a loop, such as a
+  marquee or a pulsing row, doesn't hold up an action on a control that stays in
+  place. The first action after the loop starts waits out `transition` once, and
+  the next ones go out right away. When a test leaves the device alone for more
+  than a second on Android, or three on an iOS simulator, the next action waits
+  again, for up to a second. So does an action on Android in the two and a half
+  seconds after a swipe or a drag, while a list may still be coasting, and the
+  first one after the app shows other views, such as a list in place of a
+  spinner. On an iOS
+  simulator, a change of screen that an app animates for longer than a second
+  reads as an animation that repeats, so a touch can go out before it ends, and
+  the app drops it. A control that itself keeps moving, such as a
+  button that glides back and forth, is pressed where it is heading once it has
+  moved for a second. One that moves too fast for its size, so that the press
+  could land beside it, still fails with `the element never stopped moving`. So
+  do `doubleTap()` and `tap({ count })` with more than one tap, which all go to
+  one point: they wait for the control to hold still. An
+  action on an element found by its test ID goes out
+  even when the element's own text keeps changing, such as a row with a
+  counter. `scrollTo()` reaches the edge of a list whose rows change by
+  themselves, such as rows with a timer or a pulsing dot. In `@e2e-dev/mobile`
+  those changes read as movement and it drags until the timeout.
 - **`context.foregroundApp()` on iOS** reads the device, so after
   `context.home()` it fails with `APP_NOT_OPEN` instead of naming the app the
   test opened.
+- **Another app in front on iOS:** the screen is the app in front. The app the
+  test opened stays listed after it as hidden elements, so a test can still
+  read what it showed: on a simulator as it was when iOS stopped it a moment
+  after it left, on a physical iPhone as it was at the first read after it
+  left. An app that answered no read after it left is not listed. A locator
+  matches those elements only where the app in front has no match of its own,
+  and they count as outside the viewport. `getByRole` matches no hidden
+  element, so it finds none of them: use `getByTestId`, `getByText`, or
+  `getByLabel`. A tap, a swipe, or a scroll on one waits for the app to be in
+  front again, and fails with `ACTION_FAILED` and a message that names the app
+  and says to bring it back with `context.app.open()`. A browser the app opens
+  inside itself, such as a sign in session, is part of the app's own screen
+  and is listed with it.
+  `@e2e-dev/mobile` lists only the app the test opened.
+- **Notification banners:** on iOS the banner of a notification is listed over
+  the app in front, so a locator finds it and a tap on it opens the
+  notification. `@e2e-dev/mobile` does not list it. On Android a tap on a
+  notification waits until 700 ms after the engine first read it, because
+  Android drops touches on a notification that just came in.
+- **System alerts on iOS:** while a system alert such as a permission prompt
+  covers the app, the screen lists the app with the alert over it. A tap, a
+  swipe, or a scroll on an element of the app, or a swipe on the screen, fails
+  with a message that has the alert's title and says how to answer it:
+  `context.alert('dismiss')` or `context.alert('accept')`. The engine answers
+  no alert on its own.
 - **Biometrics:** `context.setBiometrics()` and `context.enrollBiometrics()`
   fail with `UNSUPPORTED_CAPABILITY` for a sensor the simulator doesn't have,
   such as `touchid` on a Face ID iPhone. `fingerprint` works on an Android

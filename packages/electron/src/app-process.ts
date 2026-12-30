@@ -2,12 +2,11 @@ import { mkdirSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import type { Protocol } from 'devtools-protocol';
 import { Deadline, EngineError, OperationQueue, raceAbort, TestError, type EngineCall, type EngineEvent, type LogLocation } from '@e2e-dev/core/engine';
-import { consoleText, exceptionEvent, levelOf, locationOf, type Connection, type Session } from '@e2e-dev/dom/cdp';
+import { consoleText, exceptionEvent, levelOf, locationOf, releaseArguments, type Connection, type Session } from '@e2e-dev/dom/cdp';
 import { emulateTouch, followOtherRenderers, holdFirstWindows, holdNewWindows, startWindow, touchEmulationError } from './devtools.ts';
 import { answerWithin, Budget } from './budget.ts';
 import { HeldInput } from './cdp/input.ts';
 import { nextFrame } from './in-page/node-ops.ts';
-import { releaseArguments } from './console-text.ts';
 import type { DialogRouter } from './dialogs.ts';
 import type { ElectronMainModule } from './fixtures.ts';
 import { closedWindow, invalidState, notActionable, unsupported } from './errors.ts';
@@ -51,6 +50,8 @@ const ANSWER_MS = 500;
 const QUIT_POLL_MS = 100;
 
 const EXIT_WAIT_MS = 2_000;
+
+const FORCE_EXIT_MS = 1_000;
 
 const FAILURE_ANSWER_MS = 250;
 
@@ -194,10 +195,11 @@ export class AppProcess {
       const main = exited === undefined ? await answerWithin(app.main, FAILURE_ANSWER_MS) : undefined;
       const ready = main === undefined ? undefined : await answerWithin(main.evaluate(({ app: electronApp }) => electronApp.isReady(), undefined), FAILURE_ANSWER_MS);
       const stuck = [...app.pages.values()].filter((page) => !this.windows.has(page)).length;
+      const failed = [...new Set(this.windows.open().flatMap(({ page }) => (page.unreachableUrl === undefined ? [] : [page.unreachableUrl])))];
       await this.quit({ timeoutMs: 0 }, 0, FAILURE_ANSWER_MS);
       if (cause instanceof EngineError) throw cause;
       if (exited !== undefined && !budget.waits.expired()) await answerWithin(app.process.exited, budget.waits.remaining());
-      throw launchError(setup, app.process, { exited, ready, stuck, timeout, opened }, cause);
+      throw launchError(setup, app.process, { exited, ready, stuck, failed, timeout, opened }, cause);
     } finally {
       launched();
     }
@@ -303,6 +305,7 @@ export class AppProcess {
       }
       const page = new PageTarget(info.targetId, session, info.url, info.openerId === undefined ? undefined : app.pages.get(info.openerId), app.held, this.options.touchscreen);
       app.pages.set(info.targetId, page);
+      if (current()) this.windows.attach(page);
       let window: AppWindow | undefined;
       try {
         session.on('Page.domContentEventFired', () => app.wakeLaunch?.());
@@ -312,6 +315,7 @@ export class AppProcess {
           app.wakeLaunch?.();
         }
       } finally {
+        if (window === undefined) this.windows.discard(page);
         windowOf.set(page, window);
         release();
       }
@@ -319,7 +323,7 @@ export class AppProcess {
     root.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => void adopt(targetInfo, sessionId).catch(() => undefined));
     root.on('Target.targetInfoChanged', ({ targetInfo }) => {
       const changed = app.pages.get(targetInfo.targetId);
-      changed?.navigated(targetInfo.url);
+      changed?.targetNavigated(targetInfo.url);
       changed?.typed(targetInfo.type);
       changed?.focusKeyboardWith(targetInfo.type === 'webview' ? webviewFocus(app, changed, targetInfo.parentId) : undefined);
       if (targetInfo.url !== '') app.wakeLaunch?.();
@@ -496,6 +500,13 @@ export class AppProcess {
     return source === undefined ? undefined : /^window:(\d+):/.exec(source)?.[1];
   }
 
+  async refocusWebview(page: PageTarget, check: () => void): Promise<void> {
+    if (![...(this.app?.pages.values() ?? [])].some((each) => each.isGuest())) return;
+    check();
+    const { result } = await page.session.send('Runtime.evaluate', { expression: `(${REFOCUS_WEBVIEW})()`, returnByValue: true });
+    if (result.value === false) throw notActionable(WEBVIEW_KEYS_LOST);
+  }
+
   async reloadGuest(page: PageTarget, check: () => void): Promise<void> {
     const app = this.app;
     if (app === undefined) throw this.notRunning();
@@ -541,8 +552,10 @@ async function stop(app: RunningApp, graceMs: number, exitWaitMs: number): Promi
   const { process } = app;
   if (process.ended !== undefined) return;
   if (graceMs > 0 && (await quitGracefully(app, graceMs))) return;
+  const exitDeadline = new Deadline(exitWaitMs);
+  if (graceMs > 0 && (await flushAndExit(app, Math.min(FORCE_EXIT_MS, exitWaitMs / 2)))) return;
   process.killNow();
-  await answerWithin(process.exited, exitWaitMs);
+  await answerWithin(process.exited, exitDeadline.remaining());
 }
 
 async function quitGracefully(app: RunningApp, graceMs: number): Promise<boolean> {
@@ -562,6 +575,25 @@ async function quitGracefully(app: RunningApp, graceMs: number): Promise<boolean
   return (await answerWithin(process.exited, graceMs)) !== undefined;
 }
 
+async function flushAndExit(app: RunningApp, withinMs: number): Promise<boolean> {
+  const deadline = new Deadline(withinMs);
+  const main = await answerWithin(app.main, deadline.remaining());
+  if (main === undefined) return false;
+  void answerWithin(
+    main.evaluate(async ({ app: electronApp, session, webContents }, flushMs) => {
+      const sessions = new Set([session.defaultSession, ...webContents.getAllWebContents().map((contents) => contents.session)]);
+      const flushed = Promise.all([...sessions].map(async (each) => {
+        each.flushStorageData();
+        await each.cookies.flushStore();
+      }));
+      await Promise.race([flushed, new Promise((resolve) => setTimeout(resolve, flushMs))]);
+      electronApp.exit(0);
+    }, deadline.remaining() / 2),
+    deadline.remaining(),
+  );
+  return (await answerWithin(app.process.exited, deadline.remaining())) !== undefined;
+}
+
 async function loaded(app: RunningApp, pages: () => PageTarget[], deadline: Deadline, signal: AbortSignal): Promise<PageTarget> {
   try {
     while (!signal.aborted && app.process.ended === undefined) {
@@ -570,7 +602,7 @@ async function loaded(app: RunningApp, pages: () => PageTarget[], deadline: Dead
       });
       const open = pages();
       const ready = await Promise.all(open.map((page) => parsed(page, app.process.browser.root, new Deadline(Math.min(ANSWER_MS, deadline.remaining())))));
-      const first = open.find((page, index) => ready[index] === true && !page.isClosed());
+      const first = open.find((page, index) => ready[index] === true && !page.isClosed() && page.unreachableUrl === undefined);
       if (first !== undefined) return first;
       if (deadline.expired()) break;
       await answerWithin(changed, Math.min(100, deadline.remaining()));
@@ -608,7 +640,7 @@ function scriptsRan(): Promise<void> | undefined {
 function launchError(
   setup: LaunchSetup,
   process: ElectronProcess,
-  seen: { readonly exited: ProcessExit | undefined; readonly ready: boolean | undefined; readonly stuck: number; readonly timeout: number; readonly opened: boolean },
+  seen: { readonly exited: ProcessExit | undefined; readonly ready: boolean | undefined; readonly stuck: number; readonly failed: readonly string[]; readonly timeout: number; readonly opened: boolean },
   cause: unknown,
 ): EngineError {
   const { appPath } = setup.app;
@@ -623,6 +655,9 @@ function launchError(
   const timeout = (message: string) => new EngineError('INVALID_STATE', `${message}${keychainHint()}${output}`, { retryable: false, cause });
   if (seen.ready === false) {
     return timeout(`Electron did not become ready within ${seen.timeout}ms (its ready event never fired), so the app opened no window`);
+  }
+  if (seen.failed.length > 0) {
+    return new EngineError('INVALID_STATE', `the app opened no window that loaded a page within ${seen.timeout}ms: its window${seen.failed.length === 1 ? '' : 's'} could not load ${seen.failed.join(', ')}${output}`, { retryable: false, cause });
   }
   if (seen.stuck > 0) {
     return timeout(`the app opened no window that loaded a page within ${seen.timeout}ms: ${seen.stuck} window${seen.stuck === 1 ? ' has' : 's have'} loaded nothing yet`);
@@ -668,6 +703,26 @@ function webviewFocus(app: RunningApp, guest: PageTarget, embedderId: string | u
     if (result.value !== true) throw notActionable(WEBVIEW_UNFOCUSED);
   };
 }
+
+const WEBVIEW_KEYS_LOST = 'the focused element of this screen is a <webview>, and it did not take the keys; type through the screen of its guest from context.waitForScreen()';
+
+const REFOCUS_WEBVIEW = String((): boolean => {
+  const closed = (globalThis as Record<symbol, WeakMap<Element, ShadowRoot> | undefined>)[Symbol.for('e2e.closedShadowRoots')];
+  const focused = (): Element | null => {
+    let active = document.activeElement;
+    while (active !== null && active.localName !== 'webview') {
+      const inner = (active.shadowRoot ?? closed?.get(active) ?? null)?.activeElement ?? null;
+      if (inner === null) break;
+      active = inner;
+    }
+    return active;
+  };
+  const webview = focused();
+  if (webview?.localName !== 'webview' || !(webview instanceof HTMLElement)) return true;
+  webview.blur();
+  webview.focus();
+  return focused() === webview;
+});
 
 const WEBVIEW_UNFOCUSED = 'keyboard input to this screen goes through its <webview> element, and that element did not take focus in the window that holds it, so the keys would reach another element';
 
@@ -800,6 +855,7 @@ async function watchQuit(app: RunningApp, main: MainProcess, withinMs: number): 
           veto(event);
         });
         electronApp.on('will-quit', veto);
+        electronApp.on('quit', () => set(true));
         const watch = (window: Electron.BrowserWindow): void => {
           window.on('close', veto);
           window.webContents.on('will-prevent-unload', (event) => {
