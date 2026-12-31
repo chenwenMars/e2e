@@ -340,7 +340,8 @@ What survives:
 - Operations already dispatched are never retried.
 - Recovery clears old node references. Observation-derived `tapAt` and
   `doubleTapAt` calls, observation-root swipes, and focused engine keyboard input need a fresh
-  engine observation before they resume.
+  engine observation before they resume. A locator that focuses its field, as
+  `pressSequentially()` does, also lets keyboard input resume.
 - `screen.mouse` and `screen.keyboard` stay available without an agent
   observation. Read current geometry and focus with `screen.evaluate`
   before acting.
@@ -1596,7 +1597,7 @@ await context.setCookies([{ url: 'http://localhost:3000', name: 'tz', value: 'UT
 
 | Throws | When |
 | --- | --- |
-| `INVALID_ARGUMENT` | Not an array, a cookie the `Cookie` type does not allow (a wrong field type, neither or both of `url` and `domain`/`path`, a `domain` that is not a bare host, an `expires` that is not in seconds, an unknown key), or `sameSite: 'None'` without an effective `secure: true` (explicit `secure: true`, or an `https:` `url` with `secure` omitted). Nothing is set. |
+| `INVALID_ARGUMENT` | Not an array, a cookie the `Cookie` type does not allow (a wrong field type, neither or both of `url` and `domain`/`path`, a `domain` that is not a bare host, an `expires` that is not in seconds, an unknown key), a cookie the browser refuses, such as a `value` with a `;` or a `path` that does not start with `/`, or `sameSite: 'None'` without an effective `secure: true` (explicit `secure: true`, or an `https:` `url` with `secure` omitted). Nothing is set. |
 | `POLICY_DENIED` | An unparseable target or a forbidden scheme. Nothing is set. |
 
 ```ts

@@ -1827,6 +1827,61 @@ describe('deterministic actions', () => {
       expect(pans(h)).toEqual([half, half]);
     });
 
+    const cards = (depth: number, y: number, height: number) =>
+      [0, 300].map((x, at) => ({ depth, role: 'button', label: `Card ${at + 1}`, rect: { x, y, width: 300, height } }));
+    const nextPage = (depth: number) => ({ depth, role: 'button', label: 'Page 2', rect: { x: 390, y: 100, width: 390, height: 600 } });
+
+    it.each([
+      { what: 'a pager that scrolls itself', wrapper: [] },
+      { what: 'an element whose own scroll view fills it', wrapper: [{ depth: 1, role: 'View', label: 'Pager', rect: { x: 0, y: 100, width: 390, height: 600 } }] },
+    ])('starts a sideways swipe on $what below the carousel that covers its centre', async ({ wrapper }) => {
+      const depth = wrapper.length + 1;
+      const pager = { depth, role: 'ScrollView', label: wrapper.length === 0 ? 'Pager' : undefined, rect: { x: 0, y: 100, width: 390, height: 600 } };
+      const carousel = { depth: depth + 1, role: 'ScrollView', label: 'Carousel', rect: { x: 0, y: 100, width: 390, height: 330 } };
+      const nodes = [LIST_SNAPSHOT.nodes[0], ...wrapper, pager, carousel, ...cards(depth + 2, 100, 330), nextPage(depth + 1)];
+      const h = await listHarness({ ...LIST_SNAPSHOT, nodes });
+      await h.handle.perform!((await observed(h, 'Pager')).ref, { kind: 'swipe', direction: 'right', distance: 0.65, durationMs: 400 }, operation());
+      await h.handle.perform!((await observed(h, 'Carousel')).ref, { kind: 'swipe', direction: 'right', distance: 0.65, durationMs: 400 }, operation());
+      expect(pans(h)).toEqual([
+        { from: { x: 292.5, y: 565 }, to: { x: 39, y: 565 }, durationMs: 400 },
+        { from: { x: 292.5, y: 265 }, to: { x: 39, y: 265 }, durationMs: 400 },
+      ]);
+    });
+
+    it('starts a sideways swipe of the screen on the shelf at the centre of its list', async () => {
+      const shelf = (label: string, y: number) => ({ depth: 2, role: 'ScrollView', label, rect: { x: 0, y, width: 390, height: 110 } });
+      const h = await listHarness({ ...LIST_SNAPSHOT, nodes: [...LIST_SNAPSHOT.nodes.slice(0, 2), shelf('Shelf 1', 120), shelf('Shelf 2', 300)] });
+      await h.handle.perform!((await screenRootOf(h)).ref, { kind: 'swipe', direction: 'right', distance: 0.65, durationMs: 400 }, operation());
+      expect(pans(h)).toEqual([{ from: { x: 292.5, y: 400 }, to: { x: 39, y: 400 }, durationMs: 400 }]);
+    });
+
+    it('starts a sideways swipe on a card at its centre, on the gallery under its header', async () => {
+      const card = { depth: 1, role: 'View', label: 'Card', rect: { x: 0, y: 100, width: 390, height: 600 } };
+      const header = { depth: 2, role: 'button', label: 'Header', rect: { x: 0, y: 100, width: 390, height: 60 } };
+      const gallery = { depth: 2, role: 'ScrollView', label: 'Gallery', rect: { x: 0, y: 160, width: 390, height: 540 } };
+      const h = await listHarness({ ...LIST_SNAPSHOT, nodes: [LIST_SNAPSHOT.nodes[0], card, header, gallery, ...cards(3, 160, 540)] });
+      await h.handle.perform!((await observed(h, 'Card')).ref, { kind: 'swipe', direction: 'right', distance: 0.65, durationMs: 400 }, operation());
+      expect(pans(h)).toEqual([{ from: { x: 292.5, y: 400 }, to: { x: 39, y: 400 }, durationMs: 400 }]);
+    });
+
+    it('starts a sideways swipe on a pager at its centre, on the list that scrolls down in its page', async () => {
+      const pager = { depth: 1, role: 'ScrollView', label: 'Pager', rect: { x: 0, y: 100, width: 390, height: 600 } };
+      const header = { depth: 2, role: 'button', label: 'Header', rect: { x: 0, y: 100, width: 390, height: 60 } };
+      const list = { depth: 2, role: 'ScrollView', label: 'List', rect: { x: 0, y: 160, width: 390, height: 540 } };
+      const rows = [160, 430, 700].map((y, at) => ({ depth: 3, role: 'button', label: `Entry ${at + 1}`, rect: { x: 0, y, width: 390, height: 270 } }));
+      const h = await listHarness({ ...LIST_SNAPSHOT, nodes: [LIST_SNAPSHOT.nodes[0], pager, header, list, ...rows, nextPage(2)] });
+      await h.handle.perform!((await observed(h, 'Pager')).ref, { kind: 'swipe', direction: 'right', distance: 0.65, durationMs: 400 }, operation());
+      expect(pans(h)).toEqual([{ from: { x: 292.5, y: 400 }, to: { x: 39, y: 400 }, durationMs: 400 }]);
+    });
+
+    it('starts a sideways swipe at the centre of a pager whose carousel leaves no room beside it', async () => {
+      const pager = { depth: 1, role: 'ScrollView', label: 'Pager', rect: { x: 0, y: 100, width: 390, height: 600 } };
+      const carousel = { depth: 2, role: 'ScrollView', label: 'Carousel', rect: { x: 0, y: 110, width: 390, height: 580 } };
+      const h = await listHarness({ ...LIST_SNAPSHOT, nodes: [LIST_SNAPSHOT.nodes[0], pager, carousel, ...cards(3, 110, 580), nextPage(2)] });
+      await h.handle.perform!((await observed(h, 'Pager')).ref, { kind: 'swipe', direction: 'left', distance: 0.5, durationMs: 400 }, operation());
+      expect(pans(h)).toEqual([{ from: { x: 97.5, y: 400 }, to: { x: 292.5, y: 400 }, durationMs: 400 }]);
+    });
+
     it.each(['screen', 'Feed'])('scrolls %s to its top with drags that start past a header', async (target) => {
       const h = await behind({ depth: 1, role: 'View', label: 'Today', rect: { x: 0, y: 100, width: 390, height: 160 } });
       const { ref } = target === 'screen' ? await screenRootOf(h) : await observed(h, target);
@@ -1929,6 +1984,23 @@ describe('deterministic actions', () => {
       for (const name of ['Discard', 'Send']) await h.handle.perform!((await observed(h, name)).ref, { kind: 'tap' }, operation());
       const targets = h.fake.of('tap').map((tap) => (tap as { readonly target: object }).target);
       expect(targets).toEqual([expect.objectContaining({ content: ['Discard'] }), expect.not.objectContaining({ content: expect.anything() })]);
+    });
+
+    it('tells the driver what is in an Android checkbox that is tapped on its box and has no label and no test ID of its own', async () => {
+      const row = (y: number, text: string) => [
+        { depth: 1, role: 'android.widget.CheckBox', checked: false, hittable: true, rect: { x: 0, y, width: 390, height: 48 } },
+        { depth: 2, role: 'android.view.View', rect: { x: 12, y: y + 12, width: 24, height: 24 } },
+        { depth: 2, role: 'android.widget.TextView', label: text, rect: { x: 48, y, width: 300, height: 48 } },
+      ];
+      const h = harness({ platform: 'android', settle: false, transition: 0 });
+      h.fake.respond('snapshot', () => ({
+        ...LIST_SNAPSHOT,
+        nodes: [{ depth: 0, role: 'android.widget.FrameLayout', rect: { x: 0, y: 0, width: 390, height: 844 } }, ...row(200, 'Email'), ...row(300, 'SMS')],
+      }));
+      await openHandle(h);
+      await h.handle.perform!((await observed(h, 'SMS')).ref, { kind: 'tap' }, operation());
+      const box = { role: 'android.view.View', rect: { x: 12, y: 312, width: 24, height: 24 } };
+      expect(h.fake.of('tap')).toMatchObject([{ point: { x: 24, y: 324 }, target: { ...box, parent: { role: 'android.widget.CheckBox', content: ['SMS'] } } }]);
     });
 
     it('does not drag a node inside its scroll container (a row flush with an edge included) or a node outside any container', async () => {
@@ -2973,6 +3045,103 @@ describe('a covered target', () => {
     await expect(h.handle.perform!(scrolledAway.ref, { kind: 'tap' }, test())).rejects.toMatchObject(OFF_SCREEN);
     expect(Date.now() - refusedFrom).toBeLessThan(100);
     expect(h.fake.of('tap')).toHaveLength(1);
+  });
+
+  it('taps a row that the bottom of the screen cuts off on the part that shows, and refuses at once one that shows too little', async () => {
+    const h = harness({ transition: 0 });
+    await openHandle(h);
+    h.fake.respond('snapshot', () => ({
+      ...SETTINGS_SNAPSHOT,
+      nodes: [
+        SETTINGS_NODES[0]!,
+        { depth: 1, role: 'ScrollView', scrollable: true, rect: { x: 0, y: 0, ...PHONE } },
+        { depth: 2, role: 'Cell', label: 'About', identifier: 'ABOUT', hittable: true, rect: { x: 0, y: PHONE.height - 10, width: PHONE.width, height: 44 } },
+        { depth: 2, role: 'Cell', label: 'Search', hittable: false, rect: { x: 0, y: PHONE.height - 4, width: PHONE.width, height: 44 } },
+      ],
+    }));
+
+    await h.handle.perform!((await located(h, ABOUT)).ref, { kind: 'tap' }, test());
+
+    expect(h.fake.of('tap')).toMatchObject([{ point: { x: PHONE.width / 2, y: PHONE.height - 5 }, target: { identifier: 'ABOUT' } }]);
+    const sliver = await located(h, SEARCH);
+    const refusedFrom = Date.now();
+    await expect(h.handle.perform!(sliver.ref, { kind: 'tap' }, test())).rejects.toMatchObject({
+      code: 'NOT_ACTIONABLE',
+      message: expect.stringMatching(/is off screen; scroll it into view first/),
+    });
+    expect(Date.now() - refusedFrom).toBeLessThan(100);
+    expect(h.fake.of('tap')).toHaveLength(1);
+  });
+
+  it('reports the part of a node that is on the screen as its box, and keeps its own corner for a position to count from', async () => {
+    const h = harness({ transition: 0 });
+    await openHandle(h);
+    h.fake.respond('snapshot', () => ({
+      ...SETTINGS_SNAPSHOT,
+      nodes: [
+        SETTINGS_NODES[0]!,
+        { depth: 1, role: 'Cell', label: 'About', identifier: 'ABOUT', hittable: true, rect: { x: PHONE.width - 30, y: 100, width: 132, height: 44 } },
+        { depth: 1, role: 'Cell', label: 'Search', hittable: false, rect: { x: PHONE.width + 110, y: 100, width: 132, height: 44 } },
+        { depth: 1, role: 'Image', label: 'Map', identifier: 'MAP', hittable: true, rect: { x: 0, y: -500, width: PHONE.width, height: 2000 } },
+      ],
+    }));
+
+    const about = await located(h, ABOUT);
+    expect(about.rect).toEqual({ x: PHONE.width - 30, y: 100, width: 30, height: 44 });
+    expect(about.origin).toBeUndefined();
+    expect((await located(h, SEARCH)).rect).toEqual({ x: PHONE.width + 110, y: 100, width: 132, height: 44 });
+    const map = await located(h, testIdQuery('MAP'));
+    expect(map.rect).toEqual({ x: 0, y: 0, ...PHONE });
+    expect(map.origin, 'a position of (100, 900) is (100, 400) on the screen').toEqual({ x: 0, y: -500 });
+  });
+
+  it('taps a checkbox on its box, beside a label that may hold a link', async () => {
+    const h = harness({ transition: 0 });
+    await openHandle(h);
+    const row = { depth: 1, role: 'Other', roleDescription: 'checkbox', checked: false, label: 'Accept the user agreement', hittable: true };
+    h.fake.respond('snapshot', () => ({
+      ...SETTINGS_SNAPSHOT,
+      nodes: [
+        SETTINGS_NODES[0]!,
+        { ...row, identifier: 'ABOUT', rect: { x: 12, y: 318, width: 300, height: 44 } },
+        { depth: 2, role: 'Other', hittable: true, rect: { x: 12, y: 328, width: 24, height: 24 } },
+        { ...row, label: 'Search', rect: { x: 12, y: 400, width: 300, height: 44 } },
+        { depth: 2, role: 'Other', hittable: true, rect: { x: 12, y: 400, width: 300, height: 44 } },
+      ],
+    }));
+
+    const byLabel: LocatorExpression = { kind: 'query', query: { kind: 'label', value: { kind: 'string', value: 'Accept the user agreement', exact: true } } };
+    await h.handle.perform!((await located(h, ABOUT)).ref, { kind: 'tap' }, test());
+    await h.handle.perform!((await located(h, SEARCH)).ref, { kind: 'tap' }, test());
+    await h.handle.perform!((await located(h, byLabel)).ref, { kind: 'tap' }, test());
+
+    const checkbox = { role: 'Other', identifier: 'ABOUT', label: 'Accept the user agreement' };
+    expect(h.fake.of('tap')).toMatchObject([
+      { point: { x: 24, y: 340 }, target: { role: 'Other', rect: { x: 12, y: 328, width: 24, height: 24 }, parent: { ...checkbox, byIdentifier: true } } },
+      { point: { x: 162, y: 422 }, target: { label: 'Search' } },
+      { point: { x: 24, y: 340 }, target: { parent: checkbox } },
+    ]);
+    expect(h.fake.of('tap')[2], 'a checkbox asked for by its label is the one that says it').not.toHaveProperty('target.parent.byIdentifier');
+  });
+
+  it.each([
+    ['a button', { role: 'Button' }],
+    ['a view that takes touches', { role: 'android.view.ViewGroup', touchable: true }],
+  ])('taps a checkbox in its middle when the small child at its end is %s', async (_name, child) => {
+    const h = harness({ transition: 0 });
+    await openHandle(h);
+    h.fake.respond('snapshot', () => ({
+      ...SETTINGS_SNAPSHOT,
+      nodes: [
+        SETTINGS_NODES[0]!,
+        { depth: 1, role: 'Other', roleDescription: 'checkbox', checked: false, label: 'Accept the user agreement', hittable: true, identifier: 'ABOUT', rect: { x: 12, y: 318, width: 300, height: 44 } },
+        { depth: 2, hittable: true, rect: { x: 280, y: 328, width: 24, height: 24 }, ...child },
+      ],
+    }));
+
+    await h.handle.perform!((await located(h, ABOUT)).ref, { kind: 'tap' }, test());
+
+    expect(h.fake.of('tap')).toMatchObject([{ point: { x: 162, y: 340 }, target: { identifier: 'ABOUT' } }]);
   });
 
   it('names the keyboard when it is what covers the target', async () => {
