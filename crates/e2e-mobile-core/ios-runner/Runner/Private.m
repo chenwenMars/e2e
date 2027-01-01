@@ -158,12 +158,13 @@ static BOOL Send(XCSynthesizedEventRecord *record, NSString *_Nullable confirmat
   return Send(record, confirm ? @"TouchEventsCompleted" : nil, error);
 }
 
-+ (BOOL)taps:(NSInteger)count at:(CGPoint)point hold:(double)hold gap:(double)gap error:(NSError **)error {
++ (BOOL)taps:(NSArray<NSValue *> *)points hold:(double)hold gap:(double)gap error:(NSError **)error {
   __block XCSynthesizedEventRecord *record = nil;
   __block id daemon = nil;
   if (!Reach(^{
     id stream = [NSClassFromString(@"RCPSyntheticEventStream") eventStreamWithEventActions:^(id composer) {
-      for (NSInteger tap = 0; tap < count; tap++) {
+      for (NSUInteger tap = 0; tap < points.count; tap++) {
+        CGPoint point = points[tap].CGPointValue;
         if (tap > 0) [composer advanceTime:gap];
         [composer touchDown:point];
         [composer advanceTime:hold];
@@ -183,7 +184,7 @@ static BOOL Send(XCSynthesizedEventRecord *record, NSString *_Nullable confirmat
   // The daemon of iOS 27 plays it where it was composed, which is where it belongs.
   __block BOOL handed = NO;
   __block atomic_bool replied = false;
-  BOOL played = Play(count * (hold + gap) + 10, nil, ^(E2EReply reply) {
+  BOOL played = Play(points.count * (hold + gap) + 10, nil, ^(E2EReply reply) {
     [daemon _XCT_synthesizeEvent:record implicitConfirmationInterval:5 completion:^(NSError *failure) {
       atomic_store(&replied, true);
       reply(failure == nil, failure);
@@ -289,7 +290,8 @@ static BOOL SendText(void (NS_NOESCAPE ^write)(XCPointerEventPath *), NSError **
   return flags;
 }
 
-+ (nullable NSValue *)visiblePointOf:(id<XCUIElementSnapshot>)node before:(NSDate *)deadline timedOut:(BOOL *)timedOut {
+/// A point that accessibility reports of an element under the name `key`, or nil where it reports none.
+static NSValue *_Nullable PointOf(id<XCUIElementSnapshot> node, NSString *key, NSDate *deadline, BOOL *_Nullable timedOut) {
   if (timedOut) *timedOut = NO;
   __block NSValue *point = nil;
   Reach(^{
@@ -308,7 +310,6 @@ static BOOL SendText(void (NS_NOESCAPE ^write)(XCPointerEventPath *), NSError **
     if (![sessionClass respondsToSelector:shared]) return;
     id session = ((id (*)(id, SEL))objc_msgSend)(sessionClass, shared);
     if (![session respondsToSelector:fetch]) return;
-    NSString *key = @"XC_kAXXCAttributeVisiblePoint";
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block id value = nil;
     ((void (*)(id, SEL, id, id, void (^)(id, NSError *)))objc_msgSend)(session, fetch, @[key], element, ^(id reply, NSError *err) {
@@ -330,6 +331,15 @@ static BOOL SendText(void (NS_NOESCAPE ^write)(XCPointerEventPath *), NSError **
     }
   }, nil);
   return point;
+}
+
++ (nullable NSValue *)visiblePointOf:(id<XCUIElementSnapshot>)node before:(NSDate *)deadline timedOut:(BOOL *)timedOut {
+  return PointOf(node, @"XC_kAXXCAttributeVisiblePoint", deadline, timedOut);
+}
+
++ (nullable NSValue *)activationPointOf:(id<XCUIElementSnapshot>)node before:(NSDate *)deadline {
+  // The name says center, and the answer is the element's `accessibilityActivationPoint`.
+  return PointOf(node, @"XC_kAXXCAttributeCenterPoint", deadline, nil);
 }
 
 + (NSArray *)elementsAt:(NSArray<NSValue *> *)points before:(NSDate *)deadline {

@@ -4,7 +4,7 @@ use super::protocol::tests::Wire;
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -91,6 +91,11 @@ fn served(
     refusing(|_| None, serial, service, serve)
 }
 
+/// The width, height, density, rotation, and gesture strip of the display.
+fn display(values: [i32; 5]) -> Vec<u8> {
+    values.into_iter().fold(Wire::default(), Wire::int).0
+}
+
 /// The same behind an ADB server that takes no command `refuse` has a reason for.
 fn refusing(
     refuse: impl Fn(&str) -> Option<&'static str> + Send + Sync + 'static,
@@ -110,6 +115,12 @@ fn refusing(
                 }
                 if status == 0 && operation == Operation::HasCrashed as u8 && answer.is_empty() {
                     answer = vec![0];
+                }
+                if status == 0 && operation == Operation::Focus as u8 && answer.is_empty() {
+                    answer = Wire::default().int(1).0;
+                }
+                if status == 0 && operation == Operation::Display as u8 && answer.is_empty() {
+                    answer = display([1080, 2400, 420, 0, 0]);
                 }
                 server::answer(stream, id, status, false, &answer);
             }
@@ -151,19 +162,32 @@ fn window_of(density: i32, elements: &[(u32, &str, &str, [i32; 4])]) -> Vec<u8> 
     window_under(None, density, elements)
 }
 
+/// The same with the resource id of each element.
+fn window_with_ids(elements: &[(u32, &str, &str, [i32; 4])], ids: &[&str]) -> Vec<u8> {
+    window_drawn(None, 420, elements, ids)
+}
+
 /// The same with a keyboard over it, which takes the touches in its box.
 fn window_under(keyboard: Option<[i32; 4]>, density: i32, elements: &[(u32, &str, &str, [i32; 4])]) -> Vec<u8> {
+    window_drawn(keyboard, density, elements, &[])
+}
+
+fn window_drawn(keyboard: Option<[i32; 4]>, density: i32, elements: &[(u32, &str, &str, [i32; 4])], ids: &[&str]) -> Vec<u8> {
     use protocol::bits;
     let ints = |wire: Wire, values: [i32; 4]| values.into_iter().fold(wire, Wire::int);
     let null = 0xffff;
     let whole = [0, 0, 1080, 2400];
-    let mut wire = ints(Wire::default(), [1080, 2400, density, 0]).int(1000).int(-1).byte(0).short(1 + u16::from(keyboard.is_some()));
+    let mut wire = ints(Wire::default(), [1080, 2400, density, 0]).int(0).int(1000).int(-1).byte(0).short(1 + u16::from(keyboard.is_some()));
     wire = ints(ints(wire.int(1).byte(1).byte(1).int(1), whole), whole).text("App").byte(1);
     let node = |wire: Wire, bits: u32, view: u16, bounds| ints(wire.int((bits ^ (bits::VISIBLE | bits::ENABLED)) as i32).int(view.into()), bounds).short(view);
     wire = node(wire, 0, 0, whole).text("android.view.View").text("dev.app").short(null).short(null).short(null).short(null).short(elements.len() as u16);
     for (view, (bits, class, text, bounds)) in (1..).zip(elements) {
         wire = node(wire, *bits, view, *bounds).text(class).text("dev.app");
-        wire = wire.short(null).text(text).short(null).short(null).short(0);
+        wire = match ids.get(usize::from(view) - 1) {
+            Some(id) => wire.text(id),
+            None => wire.short(null),
+        };
+        wire = wire.text(text).short(null).short(null).short(0);
     }
     if let Some(keys) = keyboard {
         wire = ints(ints(wire.int(2).byte(2).byte(0).int(2), whole), keys).text("Keys").byte(0);
@@ -513,6 +537,9 @@ fn locks(serial: &str, look: impl Fn(usize, usize) -> [bool; 3] + Send + Sync + 
         stream.write_all(answer.as_bytes()).is_ok()
     };
     let (adb, session) = device(serial, service, move |operation, _| {
+        if operation == Operation::Tree as u8 {
+            return screen(420, &[]);
+        }
         if operation != Operation::LockState as u8 {
             return Vec::new();
         }
@@ -532,6 +559,14 @@ fn a_dismissal_that_the_lock_screen_missed_is_sent_again() {
     let (_, dismissals, _adb, mut session) = locks("R58M123", |_, _| [true, true, true]);
     assert_eq!(session.unlock(&call(5000)).unwrap_err().code, DriverErrorCode::UnsupportedCapability);
     assert_eq!(dismissals.load(Ordering::SeqCst), 0, "a PIN is asked for");
+}
+
+#[test]
+fn a_tv_refuses_is_locked_without_querying_the_device() {
+    let (looks, _, _adb, mut tv) = locks("emulator-5556", |_, _| [false, true, false]);
+    tv.info.kind = DeviceKind::Tv;
+    assert_eq!(tv.is_locked(&call(5000)).unwrap_err().code, DriverErrorCode::UnsupportedCapability);
+    assert_eq!(looks.load(Ordering::SeqCst), 0, "a TV is rejected before querying lock state");
 }
 
 /// An emulator's serial, whose console says that it has a hinge.
@@ -560,10 +595,109 @@ fn a_fold_ends_only_after_the_lock_screen_that_comes_late() {
     assert_eq!((failure.code, failure.delivered), (DriverErrorCode::EngineFailure, true), "a lock screen that stays: {}", failure.message);
 }
 
+fn screen_with_systemui_overlay(display_size: [i32; 2], root_bounds: [i32; 4], touchable: [i32; 4], empty_shade: bool) -> Vec<u8> {
+    use protocol::bits;
+    let ints = |wire: Wire, values: [i32; 4]| values.into_iter().fold(wire, Wire::int);
+    let (null, whole) = (0xffff, [0, 0, display_size[0], display_size[1]]);
+    let node = |wire: Wire, view: u16, bounds, package: &str| {
+        ints(wire.int((bits::VISIBLE | bits::ENABLED) as i32).int(view.into()), bounds).short(view).text("android.widget.FrameLayout").text(package)
+    };
+    let mut wire = ints(Wire::default(), [display_size[0], display_size[1], 420, 0]).int(0).int(1000).int(-1).byte(0).short(2);
+    wire = ints(ints(wire.int(1).byte(1).byte(1).int(1), whole), whole).text("App").byte(1);
+    wire = node(wire, 0, whole, "dev.app").short(null).short(null).short(null).short(null).short(0);
+    wire = ints(ints(wire.int(2).byte(3).byte(0).int(2), whole), touchable).text("NotificationShade").byte(u8::from(!empty_shade));
+    if empty_shade { wire.0 } else { node(wire, 1, root_bounds, "com.android.systemui").short(null).short(null).short(null).short(null).short(0).0 }
+}
+
+#[test]
+fn unlock_waits_for_the_keyguard_overlay_to_leave_and_skips_reading_when_already_open() {
+    let trees = Arc::new(AtomicUsize::new(0));
+    let reads = trees.clone();
+    let dismissed = Arc::new(AtomicUsize::new(0));
+    let sent = dismissed.clone();
+    let service = move |asked: &str, stream: &mut TcpStream| {
+        if words(asked).as_deref() == Some("window dismiss-keyguard") {
+            sent.fetch_add(1, Ordering::SeqCst);
+            return stream.write_all(b"").is_ok();
+        }
+        false
+    };
+    let (_adb, mut session) = device("R58M123", service, move |operation, _| {
+        if operation == Operation::LockState as u8 {
+            let locked = dismissed.load(Ordering::SeqCst) == 0;
+            return [locked, !locked, false].into_iter().fold(Wire::default(), |wire, flag| wire.byte(flag.into())).0;
+        }
+        if operation == Operation::Tree as u8 {
+            return match reads.fetch_add(1, Ordering::SeqCst) {
+                // Full-screen scrim, then an unresponsive full-screen shade, then portrait scrim over landscape display.
+                0 => screen_with_systemui_overlay([1080, 2400], [0, 0, 1080, 2400], [0, 0, 1080, 2400], false),
+                1 => screen_with_systemui_overlay([1080, 2400], [0, 0, 1080, 2400], [0, 0, 1080, 2400], true),
+                2 => screen_with_systemui_overlay([2400, 1080], [0, 0, 1080, 2400], [0, 0, 1080, 2400], false),
+                // Full-screen NotificationShade root with a small heads-up touchable strip counts as clear.
+                _ => screen_with_systemui_overlay([1080, 2400], [0, 0, 1080, 2400], [40, 120, 1040, 420], false),
+            };
+        }
+        Vec::new()
+    });
+    session.unlock(&call(5000)).unwrap();
+    assert_eq!(trees.load(Ordering::SeqCst), 4, "waits until the full-screen System UI overlay leaves");
+
+    // Already awake and unlocked: unlock() returns immediately with no tree reads.
+    session.unlock(&call(5000)).unwrap();
+    assert_eq!(trees.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn unlock_returns_ok_on_short_budget_when_overlay_stays_and_fails_on_cancel_or_driver_error() {
+    let make = |tree_reply: Arc<dyn Fn() -> Vec<u8> + Send + Sync>| {
+        let dismissed = Arc::new(AtomicUsize::new(0));
+        let sent = dismissed.clone();
+        let service = move |asked: &str, stream: &mut TcpStream| {
+            if words(asked).as_deref() == Some("window dismiss-keyguard") {
+                sent.fetch_add(1, Ordering::SeqCst);
+                return stream.write_all(b"").is_ok();
+            }
+            false
+        };
+        device("R58M123", service, move |operation, _| {
+            if operation == Operation::LockState as u8 {
+                let locked = dismissed.load(Ordering::SeqCst) == 0;
+                return [locked, !locked, false].into_iter().fold(Wire::default(), |wire, flag| wire.byte(flag.into())).0;
+            }
+            if operation == Operation::Tree as u8 {
+                return tree_reply();
+            }
+            Vec::new()
+        })
+    };
+
+    // Short budget where the overlay never leaves: still succeeds because the screen is unlocked.
+    let persistent = Arc::new(|| screen_with_systemui_overlay([1080, 2400], [0, 0, 1080, 2400], [0, 0, 1080, 2400], false));
+    let (_adb, mut session) = make(persistent.clone());
+    session.unlock(&call(200)).unwrap();
+
+    // Caller cancellation during the post-unlock wait fails with Cancelled (delivered).
+    let token = crate::call::CancelToken::default();
+    let cancel = token.clone();
+    let (_adb, mut session) = make(Arc::new(move || {
+        cancel.cancel();
+        persistent()
+    }));
+    let cancelled = session.unlock(&Call::new("test", Duration::from_secs(5), token)).unwrap_err();
+    assert_eq!((cancelled.code, cancelled.delivered), (DriverErrorCode::Cancelled, true));
+
+    // A non-timeout tree error (malformed/broken server reply) fails promptly instead of stalling for 3s.
+    let (_adb, mut session) = make(Arc::new(Vec::new));
+    let began = Instant::now();
+    let failure = session.unlock(&call(5000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::EngineFailure, true));
+    assert!(began.elapsed() < Duration::from_secs(1), "should fail promptly, took {:?}", began.elapsed());
+}
+
 /// A tree of one window with no node, which is what comes when the app does not answer.
 fn silent_screen() -> Vec<u8> {
     let whole = |wire: Wire| [0, 0, 1080, 2400].into_iter().fold(wire, Wire::int);
-    let display = [1080, 2400, 420, 0].into_iter().fold(Wire::default(), Wire::int);
+    let display = [1080, 2400, 420, 0, 0].into_iter().fold(Wire::default(), Wire::int);
     whole(whole(display.int(1000).int(-1).byte(0).short(1).int(1).byte(1).byte(1).int(1))).text("App").byte(0).0
 }
 
@@ -606,6 +740,27 @@ fn a_read_that_a_change_of_the_screen_tore_is_done_again_and_a_gap_that_stays_is
     }
 }
 
+#[test]
+fn only_a_read_for_a_screenshot_asks_whether_a_window_forbids_captures() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let flags = asked.clone();
+    let (_adb, mut session) = phone(
+        |_, _| false,
+        move |operation, arguments| match operation {
+            _ if operation == Operation::Tree as u8 => {
+                flags.lock().unwrap().push(arguments.last().copied());
+                screen(420, &[])
+            }
+            _ if operation == Operation::App as u8 => Wire::default().text("dev.app").text("App").text("1").byte(0).0,
+            _ => Vec::new(),
+        },
+    );
+    for for_screenshot in [None, Some(false), Some(true)] {
+        session.snapshot(&SnapshotParams { interactive_only: false, for_screenshot }, &call(5000)).unwrap();
+    }
+    assert_eq!(*asked.lock().unwrap(), [Some(0), Some(0), Some(1)]);
+}
+
 /// The opcode and the body of every request the device server got.
 type Asked = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
 
@@ -623,7 +778,8 @@ fn fills(status: impl Fn(u8) -> u8 + Send + Sync + 'static) -> (Asked, FakeAdb, 
                     continue;
                 }
                 log.lock().unwrap().push((operation, arguments));
-                server::answer(stream, id, status(operation), false, &[]);
+                let answer = if operation == Operation::Focus as u8 { Wire::default().int(1).0 } else { Vec::new() };
+                server::answer(stream, id, status(operation), false, &answer);
             }
         } else if asked == "sync:" {
             server::take_push(stream);
@@ -950,6 +1106,158 @@ fn a_text_that_the_app_drops_or_takes_back_is_a_failure() {
     }
 }
 
+/// The app moves the focus on right after the tap: the next field gets the text, and the one that was asked for none.
+#[test]
+fn a_text_that_went_to_the_field_after_the_one_asked_for_is_a_failure() {
+    use protocol::bits::{EDITABLE, FOCUSED};
+    let is_set = AtomicBool::new(false);
+    let (_adb, mut session) = phone(
+        |_, _| false,
+        move |operation, _| {
+            is_set.fetch_or(operation == Operation::SetText as u8, Ordering::SeqCst);
+            let text = if is_set.load(Ordering::SeqCst) { "ada" } else { "" };
+            let field = |bits, text, top| (EDITABLE | bits, "android.widget.EditText", text, [0, top, 1080, top + 100]);
+            match operation {
+                _ if operation == Operation::Tree as u8 => window_of(420, &[field(0, "", 200), field(FOCUSED, text, 400)]),
+                _ => Vec::new(),
+            }
+        },
+    );
+    let fill = FillParams { point: Point { x: 100.0, y: 95.0 }, target: None, text: "ada".into(), sensitive: false, key_delay_ms: None };
+    let failure = session.fill(&fill, &call(5000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, true));
+}
+
+/// An app that asks for two permissions in a row shows the second prompt in the place of the first, with the same buttons.
+#[test]
+fn an_answer_to_a_prompt_never_goes_to_the_one_that_took_its_place() {
+    use protocol::bits;
+    let prompt = |window: i32, package: &str, message: &str| {
+        let ints = |wire: Wire, values: &[i32]| values.iter().copied().fold(wire, Wire::int);
+        let whole = [0, 0, 1080, 2400];
+        let null = 0xffff;
+        let wire = ints(Wire::default(), &[1080, 2400, 420, 0, 0, 1000, -1]).byte(0).short(1);
+        let wire = ints(ints(wire.int(window).byte(1).byte(1).int(1), &whole), &whole).text("Prompt").byte(1);
+        let node = |wire: Wire, extra: u32, view: i32, bounds: [i32; 4], [class, id, text]: [&str; 3], children: u16| {
+            let wire = ints(wire.int((bits::VISIBLE | bits::ENABLED | extra) as i32).int(view), &bounds).short(0);
+            wire.text(class).text(package).text(&format!("{package}:id/{id}")).text(text).short(null).short(null).short(children)
+        };
+        let wire = node(wire, 0, 1, whole, ["android.widget.LinearLayout", "grant_dialog", ""], 2);
+        let wire = node(wire, 0, 2, [100, 900, 980, 1100], ["android.widget.TextView", "permission_message", message], 0);
+        node(wire, bits::CLICKABLE, 3, [100, 1200, 980, 1300], ["android.widget.Button", "permission_allow_button", "Allow"], 0).0
+    };
+    const ASKS: &str = "com.android.permissioncontroller";
+    const CAMERA: &str = "Allow App to take pictures?";
+    let camera = (7, ASKS, CAMERA);
+    let cases = [
+        (camera, true),
+        ((7, ASKS, "Allow App to record audio?"), false),
+        ((8, ASKS, CAMERA), false),
+        ((7, "com.google.android.permissioncontroller", CAMERA), false),
+    ];
+    for (next, is_answered) in cases {
+        let (first, next) = (prompt(camera.0, camera.1, camera.2), prompt(next.0, next.1, next.2));
+        let (looks, taps) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let tapped = taps.clone();
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, _| match operation {
+                _ if operation == Operation::Tree as u8 => {
+                    if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first.clone()
+                    } else {
+                        next.clone()
+                    }
+                }
+                _ if operation == Operation::Settle as u8 => Wire::default().byte(1).int(1).0,
+                _ => {
+                    tapped.fetch_add(usize::from(operation == Operation::Touch as u8), Ordering::SeqCst);
+                    Vec::new()
+                }
+            },
+        );
+        let failure = session.alert(AlertAction::Accept, &call(5000)).err().map(|failure| (failure.code, failure.delivered));
+        assert_eq!(failure, (!is_answered).then_some((DriverErrorCode::ElementNotFound, false)));
+        assert_eq!(taps.load(Ordering::SeqCst), usize::from(is_answered));
+    }
+}
+
+/// The last read before the tap tells whether the button still takes it where it was aimed at.
+#[test]
+fn an_answer_goes_to_where_the_button_of_the_alert_is_right_before_the_tap() {
+    use protocol::bits::CLICKABLE;
+    const BUTTON: &str = "android.widget.Button";
+    let button = |top: i32| ("OK", [100, top, 980, top + 100]);
+    let over = ("Saving", [0, 0, 1080, 2400]);
+    let alert = |shown: &[(&str, [i32; 4])]| {
+        let elements: Vec<_> = shown.iter().map(|(text, bounds)| (CLICKABLE, BUTTON, *text, *bounds)).collect();
+        window_with_ids(&elements, &["android:id/button1", "dev.app:id/saving"])
+    };
+    let (still, moved, covered) = (alert(&[button(1200)]), alert(&[button(1500)]), alert(&[button(1200), over]));
+    // What the third read shows, what every later one does, and where the tap goes.
+    let cases = [
+        (still.clone(), still.clone(), Ok(1250.0)),
+        (moved.clone(), moved, Ok(1550.0)),
+        (covered.clone(), still.clone(), Ok(1250.0)),
+        (covered.clone(), covered, Err((DriverErrorCode::ElementNotActionable, false))),
+    ];
+    for (third, later, expected) in cases {
+        let (looks, taps) = (AtomicUsize::new(0), Arc::new(Mutex::new(Vec::new())));
+        let (tapped, first) = (taps.clone(), still.clone());
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, arguments| match operation {
+                _ if operation == Operation::Tree as u8 => match looks.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => first.clone(),
+                    2 => third.clone(),
+                    _ => later.clone(),
+                },
+                _ if operation == Operation::Settle as u8 => Wire::default().byte(1).int(1).0,
+                _ => {
+                    if operation == Operation::Touch as u8 {
+                        tapped.lock().unwrap().push(f32::from_be_bytes(arguments[4..8].try_into().unwrap()));
+                    }
+                    Vec::new()
+                }
+            },
+        );
+        // The screen has been still for long, so the second read is enough to aim.
+        session.changed_at = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let outcome = session.alert(AlertAction::Accept, &call(if expected.is_ok() { 5000 } else { 1000 }));
+        assert_eq!(outcome.map_err(|failure| (failure.code, failure.delivered)), expected.map(drop));
+        assert_eq!(*taps.lock().unwrap(), expected.into_iter().collect::<Vec<f32>>());
+    }
+}
+
+/// The device taps on by itself, so taps that cannot all land in time would land under whatever the test does next.
+#[test]
+fn taps_that_do_not_fit_in_the_time_of_their_call_are_refused_before_the_first() {
+    let touches = Arc::new(Mutex::new(Vec::new()));
+    let log = touches.clone();
+    let (_adb, mut session) = phone(
+        |_, _| false,
+        move |operation, arguments| {
+            if operation == Operation::Touch as u8 {
+                log.lock().unwrap().push(arguments.to_vec());
+            }
+            Vec::new()
+        },
+    );
+    let taps = |count| MultiTapParams { point: Point { x: 100.0, y: 200.0 }, count, target: None };
+    let failure = session.multi_tap(&taps(200), &call(10_000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered), (DriverErrorCode::ElementNotActionable, false));
+    assert!(failure.hint.is_some_and(|hint| hint.contains("timeout")));
+    let late = session.multi_tap(&taps(2), &call(0)).unwrap_err();
+    assert_eq!((late.code, late.delivered), (DriverErrorCode::Timeout, false), "no count fits once the time is over");
+    assert!(touches.lock().unwrap().is_empty());
+
+    session.multi_tap(&taps(10), &call(10_000)).unwrap();
+    let touches = touches.lock().unwrap();
+    let int = |at: usize| i32::from_be_bytes(touches[0][at..at + 4].try_into().unwrap());
+    assert_eq!((touches.len(), int(8)), (1, 10));
+    assert!((1..=10_000).contains(&int(20)), "the device is told when to stop: {}", int(20));
+}
+
 #[test]
 fn a_reinstall_from_something_that_is_no_file_removes_nothing() {
     let (adb, mut session) = printing(|command| command.starts_with("package path").then_some("package:/data/app/base.apk"));
@@ -1044,7 +1352,7 @@ fn screen_with_notification(title: &str) -> Vec<u8> {
     let node = |wire: Wire, bits: u32, view: u16, bounds, class: &str, package: &str| {
         ints(wire.int((bits | bits::VISIBLE | bits::ENABLED) as i32).int(view.into()), bounds).short(view).text(class).text(package)
     };
-    let mut wire = ints(Wire::default(), [1080, 2400, 420, 0]).int(1000).int(-1).byte(0).short(2);
+    let mut wire = ints(Wire::default(), [1080, 2400, 420, 0]).int(0).int(1000).int(-1).byte(0).short(2);
     wire = ints(ints(wire.int(1).byte(1).byte(1).int(1), whole), whole).text("App").byte(1);
     wire = node(wire, 0, 0, whole, "android.view.View", "dev.app").short(null).short(null).short(null).short(null).short(0);
     wire = ints(ints(wire.int(2).byte(3).byte(0).int(2), whole), row).text("NotificationShade").byte(1);
@@ -1134,7 +1442,7 @@ fn frames_that_look_the_same_hold_a_tap_only_until_the_last_change_showed() {
         move |operation, _| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &[("Submit", [0, 1000, 1080, 1100])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), 900i32.to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), 900i32.to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1176,9 +1484,9 @@ fn a_screen_that_draws_on_by_itself_holds_a_tap_once_and_a_new_window_holds_the_
         move |operation, _| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &[("Submit", [0, 1000, 1080, 1100])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 // The id of its one window.
-                tree[27..31].copy_from_slice(&(1 + i32::from(shown.load(Ordering::SeqCst))).to_be_bytes());
+                tree[31..35].copy_from_slice(&(1 + i32::from(shown.load(Ordering::SeqCst))).to_be_bytes());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1226,7 +1534,7 @@ fn a_wait_that_saw_the_screen_draw_to_its_end_tells_the_next_tap_not_to_wait() {
         move |operation, _| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &[("Submit", [0, 1000, 1080, 1100])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1268,7 +1576,7 @@ fn a_short_wait_that_saw_the_screen_draw_does_not_join_a_look_from_long_before_i
         move |operation, _| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &[("Submit", [0, 1000, 1080, 1100])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1311,7 +1619,7 @@ fn a_screen_that_draws_after_a_swipe_holds_a_tap_until_a_fling_has_ended() {
         move |operation, _| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &[("Submit", [0, 1000, 1080, 1100])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1361,7 +1669,7 @@ fn a_row_that_goes_on_after_a_swipe_is_not_met_on_its_way_before_a_fling_has_end
                 // It goes down by 200 pixels a second.
                 let top = 200 + (began.elapsed().as_millis() / 5) as i32;
                 let mut tree = screen(420, &[("Row", [0, top, 1080, top + 200])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Touch as u8 => {
@@ -1411,7 +1719,7 @@ fn a_control_that_never_stops_takes_no_tap_where_something_is_over_it_ahead() {
                 let top = 200 + (began.elapsed().as_millis() * 2 / 5) as i32;
                 let (row, ahead) = (("Row", [0, top, 1080, top + 200]), ("Ahead", [0, top + 101, 1080, top + 400]));
                 let mut tree = if over.load(Ordering::SeqCst) { screen(420, &[row, ahead]) } else { screen(420, &[row]) };
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Touch as u8 => {
@@ -1459,7 +1767,7 @@ fn a_control_that_never_stops_takes_no_two_taps_in_a_row() {
                 // It goes down by 400 pixels a second.
                 let top = 200 + (began.elapsed().as_millis() * 2 / 5) as i32;
                 let mut tree = screen(420, &[("Row", [0, top, 1080, top + 200])]);
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Touch as u8 => {
@@ -1509,7 +1817,7 @@ fn covered_ahead_and_then(later: (u32, Option<i32>)) -> DriverFailure {
             // What is over it begins a pixel below its center while it glides, and stays where that ended.
             let ahead = if glides { top + 101 } else { 941 };
             let mut tree = window_of(420, &[row, (CLICKABLE, "android.widget.Button", "Ahead", [0, ahead, 1080, ahead + 300])]);
-            tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+            tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
             tree
         },
     );
@@ -1552,7 +1860,7 @@ fn checkbox_with_a_box(off: u32) -> Vec<u8> {
     use protocol::bits;
     let ints = |wire: Wire, values: [i32; 4]| values.into_iter().fold(wire, Wire::int);
     let (null, whole) = (0xffff, [0, 0, 1080, 2400]);
-    let mut wire = ints(Wire::default(), [1080, 2400, 420, 0]).int(1000).int(-1).byte(0).short(1);
+    let mut wire = ints(Wire::default(), [1080, 2400, 420, 0]).int(0).int(1000).int(-1).byte(0).short(1);
     wire = ints(ints(wire.int(1).byte(1).byte(1).int(1), whole), whole).text("App").byte(1);
     let node = |wire: Wire, bits: u32, view: u16, bounds| ints(wire.int((bits ^ (bits::VISIBLE | bits::ENABLED)) as i32).int(view.into()), bounds).short(view);
     let plain = |wire: Wire, children: u16| wire.text("android.view.View").text("dev.app").short(null).short(null).short(null).short(null).short(children);
@@ -1618,7 +1926,7 @@ fn tap_card(timeout: u64, drawn: impl Fn(i32) -> Vec<(&'static str, [i32; 4])> +
         move |operation, arguments| match operation {
             _ if operation == Operation::Tree as u8 => {
                 let mut tree = screen(420, &drawn(began.elapsed().as_millis() as i32));
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Touch as u8 => {
@@ -1708,7 +2016,7 @@ fn a_screen_that_drew_on_by_itself_holds_a_tap_once_other_things_are_on_it() {
                 let open = (protocol::bits::CLICKABLE, "android.widget.Button", "Open", [0, 1000, 1080, 1100]);
                 // A view is known by its place in the list here, so two rows are other views than one spinner.
                 let mut tree = if shown.load(Ordering::SeqCst) { window_of(420, &[rows[0], rows[1], open]) } else { window_of(420, &[spinner, open]) };
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 tree
             }
             _ if operation == Operation::Settle as u8 => {
@@ -1769,7 +2077,7 @@ fn a_field_on_a_screen_that_draws_on_is_tapped_by_its_view_and_one_on_a_still_sc
                 let mut tree = window_of(420, &[field, (0, "android.view.View", "Search", [0, 1000, 1080, 1100])]);
                 if state != STILL {
                     // It drew a frame just now.
-                    tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                    tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 }
                 return tree;
             }
@@ -1829,7 +2137,7 @@ fn a_field_that_is_found_by_its_view_is_tapped_as_far_from_its_center_as_its_cle
                 let field = (EDITABLE, "android.widget.EditText", "", [0, top, 400, top + 100]);
                 let mut tree = window_of(420, &[field, (CLICKABLE, "android.widget.Button", "Bar", [0, 900, 300, 1800])]);
                 // It drew a frame just now.
-                tree[16..24].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
+                tree[20..28].copy_from_slice(&[0i32.to_be_bytes(), (-1i32).to_be_bytes()].concat());
                 return tree;
             }
             if operation == Operation::Focus as u8 {
@@ -1916,6 +2224,95 @@ fn what_is_carried_goes_a_little_past_its_drop_and_a_swipe_does_not() {
         .map(|(_, arguments)| f32::from_be_bytes(arguments[arguments.len() - 4..].try_into().unwrap()))
         .collect();
     assert_eq!(past, [4.0, 0.0]);
+}
+
+/// A touch in the strip starts Recents under it, also one that the app gets, and a drag from there leaves the app.
+#[test]
+fn no_finger_goes_down_by_itself_where_android_takes_it_for_a_gesture() {
+    for strip in [84, 0] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, arguments| {
+                log.lock().unwrap().push((operation, arguments.to_vec()));
+                if operation == Operation::Settle as u8 {
+                    return Wire::default().byte(1).int(1).0;
+                }
+                if operation == Operation::Display as u8 {
+                    return display([1080, 2400, 420, 0, strip]);
+                }
+                let mut tree = screen(420, &[("Buy", [0, 2280, 1080, 2400])]);
+                tree[16..20].copy_from_slice(&i32::to_be_bytes(strip));
+                if operation == Operation::Tree as u8 { tree } else { Vec::new() }
+            },
+        );
+        let tree = session.read_tree(&call(5000)).unwrap();
+        let geometry = session.geometry;
+        let nodes = tree::shown_nodes(&tree, &geometry);
+        let node = nodes.iter().find(|node| node.label.as_deref() == Some("Buy")).unwrap();
+        let target = NodeTarget {
+            role: node.role.clone(),
+            identifier: None,
+            label: node.label.clone(),
+            rect: node.rect,
+            parent: None,
+            secure: false,
+            bundle_id: None,
+            content: None,
+            by_identifier: false,
+        };
+        let (from, to) = (node.rect.center(), Point { x: 200.0, y: 300.0 });
+        session.tap(&TapParams { point: from, target: Some(target.clone()) }, &call(5000)).unwrap();
+        session.drag(&DragParams { from, to, hold_ms: 600, duration_ms: 500, target: Some(target) }, &call(5000)).unwrap();
+        // A point that a test names is its own to choose, and the app gets a tap there.
+        let at = |y: f64| geometry.units(Point { x: 540.0, y });
+        session.tap(&TapParams { point: at(2350.0), target: None }, &call(5000)).unwrap();
+        session.swipe(&SwipeParams { from: at(2314.0), to, duration_ms: 300 }, &call(5000)).unwrap();
+        let swipe = session.swipe(&SwipeParams { from: at(2320.0), to, duration_ms: 300 }, &call(5000));
+        let sent = |kind: Operation| {
+            let seen = seen.lock().unwrap();
+            let y = |arguments: &[u8]| f32::from_be_bytes(arguments[4..8].try_into().unwrap()).round() as i32;
+            seen.iter().filter(|(operation, _)| *operation == kind as u8).map(|(_, arguments)| y(arguments)).collect::<Vec<_>>()
+        };
+        if strip == 0 {
+            swipe.unwrap();
+            assert_eq!((sent(Operation::Touch), sent(Operation::Drag)), (vec![2340, 2350], vec![2340, 2314, 2320]));
+            continue;
+        }
+        let refused = swipe.unwrap_err();
+        assert_eq!((refused.code, refused.delivered), (DriverErrorCode::ElementNotActionable, false));
+        assert!(refused.hint.as_deref().is_some_and(|hint| hint.contains("above y = 882")), "{refused:?}");
+        assert_eq!((sent(Operation::Touch), sent(Operation::Drag)), (vec![2298, 2350], vec![2298, 2314]));
+    }
+}
+
+#[test]
+fn a_swipe_after_a_turn_starts_above_the_strip_of_the_display_as_it_is_now() {
+    let (portrait, landscape) = ([1080, 2400, 420, 0, 84], [2400, 1080, 420, 1, 84]);
+    for (before, now, y, goes) in [(portrait, landscape, 1020.0, false), (landscape, portrait, 1020.0, true)] {
+        let drags = Arc::new(AtomicU32::new(0));
+        let sent = drags.clone();
+        let (_adb, mut session) = phone(
+            |_, _| false,
+            move |operation, _| match operation {
+                _ if operation == Operation::Tree as u8 => {
+                    let mut tree = screen(420, &[]);
+                    tree[..20].copy_from_slice(&display(before));
+                    tree
+                }
+                _ if operation == Operation::Display as u8 => display(now),
+                _ => {
+                    sent.fetch_add(u32::from(operation == Operation::Drag as u8), Ordering::SeqCst);
+                    Vec::new()
+                }
+            },
+        );
+        session.read_tree(&call(5000)).unwrap();
+        let [from, to] = [y, 300.0].map(|y| session.geometry.units(Point { x: 540.0, y }));
+        let swiped = session.swipe(&SwipeParams { from, to, duration_ms: 300 }, &call(5000));
+        assert_eq!((swiped.is_ok(), drags.load(Ordering::SeqCst)), (goes, u32::from(goes)), "{swiped:?}");
+    }
 }
 
 #[test]
@@ -2033,6 +2430,58 @@ fn an_older_android_gets_only_commands_it_has() {
         let commands = commands(&adb);
         assert!(!commands.iter().any(|command| command.contains(FLAGS)), "API {sdk}");
         assert!([turns_on, turns].iter().all(|wanted| commands.iter().any(|command| command == wanted)), "API {sdk}: {commands:?}");
+    }
+}
+
+/// The display reports its new rotation before Android animates the turn, and until that ends a tree has boxes of neither.
+#[test]
+fn a_turn_ends_once_the_screen_settled_and_no_later_than_its_call() {
+    /// What ends the wait for a screen.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ends {
+        Settled,
+        Cancelled,
+        OutOfTime,
+    }
+    for ends in [Ends::Settled, Ends::Cancelled, Ends::OutOfTime] {
+        let (turned, waits) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+        let (turns, turning, waited) = (turned.clone(), turned.clone(), waits.clone());
+        let token = crate::call::CancelToken::default();
+        let cancel = token.clone();
+        let (_adb, mut session) = phone(
+            move |asked, _| {
+                turns.fetch_or(words(asked).is_some_and(|words| words == "window user-rotation lock 1"), Ordering::SeqCst);
+                false
+            },
+            move |operation, _| match operation {
+                _ if operation == Operation::Tree as u8 => {
+                    let mut tree = screen(420, &[]);
+                    if turning.load(Ordering::SeqCst) {
+                        tree[..20].copy_from_slice(&display([2400, 1080, 420, 1, 0]));
+                    }
+                    tree
+                }
+                _ if operation == Operation::Settle as u8 => {
+                    let looks = waited.fetch_add(1, Ordering::SeqCst) + 1;
+                    if ends == Ends::Cancelled {
+                        cancel.cancel();
+                    }
+                    Wire::default().byte((ends == Ends::Settled && looks == 3).into()).int(1).0
+                }
+                _ => Vec::new(),
+            },
+        );
+        session.hello.sdk = 36;
+        session.set_orientation(Orientation::Portrait, &call(5000)).unwrap();
+        assert_eq!(waits.load(Ordering::SeqCst), 0, "a screen that is that way already does not turn");
+        let limit = Duration::from_millis(if ends == Ends::OutOfTime { 300 } else { 5000 });
+        let outcome = session.set_orientation(Orientation::LandscapeLeft, &Call::new("setOrientation", limit, token));
+        let code = outcome.map_err(|failure| (failure.code, failure.delivered));
+        match ends {
+            Ends::Settled => assert_eq!((code, waits.load(Ordering::SeqCst)), (Ok(()), 3)),
+            Ends::Cancelled => assert_eq!((code, waits.load(Ordering::SeqCst)), (Err((DriverErrorCode::Cancelled, true)), 1)),
+            Ends::OutOfTime => assert_eq!(code, Err((DriverErrorCode::Timeout, true))),
+        }
     }
 }
 
@@ -2412,6 +2861,43 @@ fn a_recording_whose_transfer_failed_is_brought_here_by_the_next_stop() {
     assert_eq!((failure.delivered, failure.retryable), (false, true), "{}", failure.message);
     assert_eq!(session.stop_video(&call(5000)).unwrap().duration_ms, 2500.0);
     assert!(adb.services().last().unwrap().ends_with("rm -f /data/local/tmp/e2e-video-42.mp4"));
+    let _ = std::fs::remove_file(&params.path);
+}
+
+#[test]
+fn a_recording_whose_interrupt_failed_is_interrupted_again_by_the_next_stop() {
+    let (interrupted, interrupts) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let index = [&36u32.to_be_bytes()[..], b"moov", &28u32.to_be_bytes(), b"mvhd", &[0; 12], &1000u32.to_be_bytes(), &2500u32.to_be_bytes()].concat();
+    let whole = [&b"DATA"[..], &(index.len() as u32).to_le_bytes(), &index, b"DONE\0\0\0\0"].concat();
+    let service = move |asked: &str, stream: &mut TcpStream| {
+        if asked.contains("kill -INT 42") && interrupts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return stream.write_all(&packet(3, &[1])).is_ok();
+        }
+        recorder(asked, stream, &interrupted, &packet(3, &[0]), || whole.clone())
+    };
+    let (adb, mut session) = phone(service, |_, _| Vec::new());
+    let params = video("interrupt", false);
+    session.start_video(&params, &call(5000)).unwrap();
+    let failure = session.stop_video(&call(3000)).unwrap_err();
+    assert_eq!((failure.code, failure.delivered, failure.retryable), (DriverErrorCode::EngineFailure, false, true), "{}", failure.message);
+    assert_eq!(session.stop_video(&call(5000)).unwrap().duration_ms, 2500.0);
+    assert_eq!(adb.services().iter().filter(|service| service.contains("kill -INT 42")).count(), 2);
+    let _ = std::fs::remove_file(&params.path);
+}
+
+#[test]
+fn a_recorder_that_ended_before_its_interrupt_leaves_a_whole_recording() {
+    let interrupted = AtomicBool::new(false);
+    let index = [&36u32.to_be_bytes()[..], b"moov", &28u32.to_be_bytes(), b"mvhd", &[0; 12], &1000u32.to_be_bytes(), &2500u32.to_be_bytes()].concat();
+    let whole = [&b"DATA"[..], &(index.len() as u32).to_le_bytes(), &index, b"DONE\0\0\0\0"].concat();
+    let service = move |asked: &str, stream: &mut TcpStream| {
+        let handled = recorder(asked, stream, &interrupted, &packet(3, &[0]), || whole.clone());
+        if asked.contains("kill -INT 42") { stream.write_all(&packet(3, &[1])).is_ok() } else { handled }
+    };
+    let (_adb, mut session) = phone(service, |_, _| Vec::new());
+    let params = video("ended", false);
+    session.start_video(&params, &call(5000)).unwrap();
+    assert_eq!(session.stop_video(&call(5000)).unwrap().duration_ms, 2500.0);
     let _ = std::fs::remove_file(&params.path);
 }
 
